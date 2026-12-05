@@ -1,0 +1,20 @@
+-- SPDX-License-Identifier: Apache-2.0
+import CausalEndocrineGate
+
+#print axioms CausalEndocrineGate.causal_dag_strict_ordering
+#print axioms CausalEndocrineGate.causal_dag_irrefl_and_asymm
+#print axioms CausalEndocrineGate.causal_step_future_independence
+#print axioms CausalEndocrineGate.causal_reward_feedback_isolation
+#print axioms CausalEndocrineGate.counterfactual_knockout_exact
+#print axioms CausalEndocrineGate.hormone_step_bibo
+#print axioms CausalEndocrineGate.hormone_traj_bibo
+#print axioms CausalEndocrineGate.somatic_closure_cost_bound
+#print axioms CausalEndocrineGate.closed_pathway_zero_compute
+#print axioms CausalEndocrineGate.alarm_locks_risky_and_plasticity
+#print axioms CausalEndocrineGate.three_factor_zero_annihilation
+#print axioms CausalEndocrineGate.delta_w_zero_when_gate_closed
+#print axioms CausalEndocrineGate.lora_step_norm_bound
+#print axioms CausalEndocrineGate.lora_cumulative_norm_bound
+#print axioms CausalEndocrineGate.atomic_rollback_exact_z
+#print axioms CausalEndocrineGate.d3_quadratic_annihilation_z
+#print axioms CausalEndocrineGate.b2pro_pcie_and_budget_witnesses

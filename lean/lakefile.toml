@@ -1,0 +1,9 @@
+name = "CausalEndocrineGate"
+version = "0.1.0"
+defaultTargets = ["CausalEndocrineGate", "VerifyAxioms"]
+
+[[lean_lib]]
+name = "CausalEndocrineGate"
+
+[[lean_lib]]
+name = "VerifyAxioms"

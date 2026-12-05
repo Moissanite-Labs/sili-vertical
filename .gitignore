@@ -1,0 +1,18 @@
+# Build outputs & binaries (ELF=0, WEIGHTS=0, PYCACHE=0)
+build/
+*.so
+*.o
+*.a
+*.bin
+*.slqw
+*.safetensors
+*.pt
+*.pth
+*.npy
+*.npz
+*.pkl
+__pycache__/
+*.py[cod]
+.pytest_cache/
+lean/.lake/
+*.tmp
