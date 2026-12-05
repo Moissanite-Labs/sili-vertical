@@ -9,7 +9,7 @@ Fuses:
      `majflt` + smooth anti-chatter prefetch/loop scale-down under SM clock drop or active
      thermal/power throttle masks (`0x448` / `SW_THERMAL` / `SW_POWER_CAP` / `HW_THERMAL`).
   3. Async `5.5 MiB` double-buffered `DeltaW_ctx` weight-space slot +
-     `CausalEndocrineGate` (`17/17 []` Lean spec + branchless C11 parity) + exact-integer
+     `CausalEndocrineGate` (`18/18 []` Lean spec + branchless C11 parity) + exact-integer
      `DetReduce` `OrthTriad` (`Pre-Quench D3` + Cumulative Anchor Rollback closing
      `ker(D3) = deg <= 2` solo stealth ramps).
   4. Honest EMA/Simplex MoE routing (explicitly rejecting QSI on zero-sum Zipf simplexes).
@@ -329,7 +329,7 @@ class NvmlTelemetryMonitor:
                 self._initialized = False
 
 
-# --- Exact Lean 4.36.0 CausalEndocrineGate Mirror (17/17 [] axioms, Q = 1024) ---
+# --- Exact Lean 4.36.0 CausalEndocrineGate Mirror (18/18 [] axioms, Q = 1024) ---
 
 def _require_u32_c2(val: Any, name: str) -> int:
     v = require_exact_int(val, "C2_INT", name)

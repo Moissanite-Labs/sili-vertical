@@ -28,6 +28,9 @@ from .center2_runtime import (
     read_linux_process_proprioception,
 )
 from .codecs_ref import (
+    ATTN_MASK_GLOBAL,
+    ATTN_MASK_K_EQ_V,
+    ATTN_MASK_MLA,
     CODEC_D4_4D4STAR_H64,
     CODEC_D4_SHIFT256_H64,
     CODEC_D4_SHIFT256_H128,
@@ -36,6 +39,7 @@ from .codecs_ref import (
     CODEC_FP32_RAW,
     CODEC_INT64_RAW,
     CODEC_MXFP8_G32,
+    FAMILY_IDS,
     FP8_E4M3FN_LUT,
     GIB,
     MIB,
@@ -47,6 +51,7 @@ from .codecs_ref import (
     parse_slqw4_header_py,
     parse_slqw_header_py,
     require,
+    require_exact_bool,
     require_exact_int,
     unpack_d4_4d4star_h64_py,
     unpack_d4_shift256_h64_py,
@@ -2775,9 +2780,10 @@ def reference_greedy_decode_slqw4_py(
 class Slqw5ArchiveLoader:
     """Universal fail-closed C11 mmap loader and codec/adapter dispatcher for .slqw v4 and v5 archives.
 
-    Validates the 256-byte header, IEEE CRC-32, manifest architecture/v5_ext schema, and every
-    tensor slice across all 10 Phase-1 families, exposing zero-copy slice reads and CPU
-    dequantization across every v4/v5 codec (including A4 D4/4D4* and D4_SHIFT256_H128).
+    Validates the 256-byte header, IEEE CRC-32, manifest architecture/v5_ext schema, MLA compressed-KV
+    routing contract when present, and every tensor slice across all 10 family IDs (11 Phase-1 specs),
+    exposing zero-copy slice reads and CPU dequantization across every v4/v5 codec (including A4 D4/4D4*
+    and D4_SHIFT256_H128).
     """
 
     def __init__(
@@ -2816,6 +2822,32 @@ class Slqw5ArchiveLoader:
             )
             require(isinstance(self.manifest["architecture"], dict), "MANIFEST_SCHEMA", "architecture must be object")
             require(isinstance(self.manifest["tensors"], list), "MANIFEST_SCHEMA", "tensors must be list")
+            if self.v5_ext is not None:
+                is_mla = (
+                    self.v5_ext["family_id"] == FAMILY_IDS["eka1_mla_latent_moe"]
+                    or (self.v5_ext["attn_mask"] & ATTN_MASK_MLA) != 0
+                )
+                if is_mla and "mla_ext" in self.manifest:
+                    mla_ext = self.manifest["mla_ext"]
+                    require(isinstance(mla_ext, dict), "SLQW_BAD_MLA_CONTRACT", "mla_ext must be an object")
+                    kv_rank = require_exact_int(mla_ext.get("kv_lora_rank"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.kv_lora_rank")
+                    rope_d = require_exact_int(mla_ext.get("qk_rope_head_dim"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.qk_rope_head_dim")
+                    g_kvh = require_exact_int(mla_ext.get("global_kv_heads"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.global_kv_heads")
+                    g_hd = require_exact_int(mla_ext.get("global_head_dim"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.global_head_dim")
+                    g_keqv = require_exact_bool(mla_ext.get("global_k_eq_v"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.global_k_eq_v")
+                    require_exact_bool(mla_ext.get("rotary_interleaved"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.rotary_interleaved")
+                    req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
+                    require(
+                        (self.v5_ext["attn_mask"] & req_mla) == req_mla
+                        and g_kvh == 1
+                        and g_keqv is True
+                        and kv_rank > 0
+                        and rope_d > 0
+                        and g_hd == kv_rank + rope_d
+                        and self.v5_ext["global_head_dim"] == g_hd,
+                        "SLQW_BAD_MLA_CONTRACT",
+                        f"MLA header/manifest stride mismatch (header={self.v5_ext['global_head_dim']}, mla_ext={g_hd})",
+                    )
             p_bytes = int(self.mm.payload_bytes)
             self.tensors: dict[str, tuple[int, int, int, tuple[int, ...]]] = {}
             for entry in self.manifest["tensors"]:
@@ -2838,13 +2870,17 @@ class Slqw5ArchiveLoader:
         self.close()
 
     def routing_descriptor(self) -> dict[str, Any]:
-        return {
+        desc: dict[str, Any] = {
             "version": self.version,
             "v5_ext": dict(self.v5_ext) if self.v5_ext is not None else None,
             "architecture": dict(self.manifest["architecture"]),
             "tensor_count": len(self.tensors),
             "codecs_used": sorted({v[2] for v in self.tensors.values()}),
         }
+        for ext_k in ("mla_ext", "latent_moe_ext", "mamba2_ext", "header_contract"):
+            if ext_k in self.manifest and isinstance(self.manifest[ext_k], dict):
+                desc[ext_k] = dict(self.manifest[ext_k])
+        return desc
 
     def tensor_bytes(self, name: str) -> bytes:
         require(self.mm is not None, "SLQW_CLOSED", "loader closed")

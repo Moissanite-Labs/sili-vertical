@@ -942,4 +942,27 @@ theorem b2pro_pcie_and_budget_witnesses :
   · exact divPow2_two_pow_sub_one 10
   · exact divPow2_two_pow_mul 10 1024
 
+/-- Theorem 18: Concrete exact-integer `.slqw v5` EKA-1 (`A3-MLA + LatentMoE + Mamba-2`)
+routing-bump and 64K-context RTX 3080 8 GiB VRAM sharpness-wall witnesses (zero floats). -/
+theorem eka1_v5_routing_and_64k_vram_witnesses :
+    -- (1) Atomic v5 routing bump: 9 -> 10 families, 0x1F -> 0x3F valid mask, EKA-1 mask 0x25 = 37
+    (9 + 1 = 10) ∧ (31 + 32 = 63) ∧ (1 + 4 + 32 = 37) ∧ (37 < 63) ∧
+    -- (2) Compressed MLA KV stride: 6 layers * 1 latent head * 320 dims = 1920 elems/tok
+    (6 * 1 * 320 = 1920) ∧ (1920 * 9 = 1080 * 16) ∧ (1920 * 2 = 3840) ∧
+    -- (3) 64K-context NVFP4 KV total (7,667,264,384 B) + 448 MiB CUDA/prefill reserve fits < 7.7 GiB
+    (7199476608 + 49930240 + 347078656 + 1080 * 65536 = 7667264384) ∧
+    (7667264384 + 469762048 < 8267812044) ∧
+    -- (4) 64K-context BF16 KV total (7,848,143,744 B) + 448 MiB reserve breaches 7.7 GiB while < 8.0 GiB
+    (7199476608 + 49930240 + 347078656 + 3840 * 65536 = 7848143744) ∧
+    (8267812044 < 7848143744 + 469762048) ∧
+    (7848143744 + 469762048 < 8589934592) ∧
+    -- (5) Host RAM footprint (1,246,502,912 B) fits well below 26 GiB usable cap
+    (1246502912 < 27917287424) := by
+  refine ⟨rfl, rfl, rfl, ?_, rfl, rfl, rfl, rfl, ?_, rfl, ?_, ?_, ?_⟩
+  · exact nat_lt_of_add_eq 37 63 25 rfl
+  · exact nat_lt_of_add_eq (7667264384 + 469762048) 8267812044 130785611 rfl
+  · exact nat_lt_of_add_eq 8267812044 (7848143744 + 469762048) 50093747 rfl
+  · exact nat_lt_of_add_eq (7848143744 + 469762048) 8589934592 272028799 rfl
+  · exact nat_lt_of_add_eq 1246502912 27917287424 26670784511 rfl
+
 end CausalEndocrineGate

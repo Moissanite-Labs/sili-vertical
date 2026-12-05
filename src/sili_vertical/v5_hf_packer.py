@@ -17,7 +17,7 @@ importable `sili_vertical.v5_hf_packer` module. Pure Python stdlib at import tim
 
 Implements:
   - Exact integer/Fraction VRAM, Host RAM, and timeout-inclusive HF Jobs budget oracle
-    across 10 reference open-weight model specs spanning 9 family IDs (8 model lineages; timeout-inclusive pricing, 0 unpriced buffer).
+    across 11 reference open-weight model specs spanning 10 family IDs (9 model lineages; timeout-inclusive pricing, 0 unpriced buffer).
   - Shard-by-shard streaming safetensors -> `.slqw v5` vectorized FP32 PyTorch/CUDA quantizer
     supporting F32/F16/BF16/F8_E4M3 (scalar, 2-D blockwise, and MXFP8 U8 UE8M0)/U8
     (MXFP4 & NVFP4 with per-expert amax/scale_2)/I64, cross-shard companion scale
@@ -62,6 +62,7 @@ try:
         ATTN_MASK_GLOBAL,
         ATTN_MASK_K_EQ_V,
         ATTN_MASK_KBIAS_SINK,
+        ATTN_MASK_MLA,
         ATTN_MASK_NOPE,
         ATTN_MASK_SWA,
         ATTN_MASK_VALID,
@@ -99,6 +100,7 @@ try:
         pack_e8_h64_py,
         parse_slqw_header_py,
         require,
+        require_exact_bool,
         require_exact_int,
         require_finite_float,
         unpack_d4_4d4star_h64_py,
@@ -133,14 +135,15 @@ except ImportError:
     FAMILY_IDS: dict[str, int] = {
         "qwen4_moe": 1, "gemma4_dense": 2, "gemma4_moe": 3, "gpt_oss_moe": 4,
         "muse_glimmer_dense": 5, "mistral_dense": 6, "nemotron_h_moe": 7,
-        "inkling2_loop_moe": 8, "goedel_gdn_dense": 9,
+        "inkling2_loop_moe": 8, "goedel_gdn_dense": 9, "eka1_mla_latent_moe": 10,
     }
     ATTN_MASK_GLOBAL = 1 << 0
     ATTN_MASK_SWA = 1 << 1
     ATTN_MASK_K_EQ_V = 1 << 2
     ATTN_MASK_KBIAS_SINK = 1 << 3
     ATTN_MASK_NOPE = 1 << 4
-    ATTN_MASK_VALID = 0x1F
+    ATTN_MASK_MLA = 1 << 5
+    ATTN_MASK_VALID = 0x3F
     SSM_KIND_IDS: dict[str, int] = {"none": 0, "gdn": 1, "mamba2": 2}
     FFN_ACT_IDS: dict[str, int] = {"silu": 1, "gelu_pytorch_tanh": 2, "relu2": 3, "clamped_swiglu": 4}
     BANNED_OPERATORS: dict[str, str] = {
@@ -164,6 +167,10 @@ except ImportError:
 
     def require_exact_int(val: Any, code: str, name: str) -> int:
         require(type(val) is int, code, f"{name} must be exact int, got {type(val).__name__}")
+        return val
+
+    def require_exact_bool(val: Any, code: str, name: str) -> bool:
+        require(type(val) is bool, code, f"{name} must be exact bool, got {type(val).__name__}")
         return val
 
     def require_finite_float(val: Any, code: str, name: str) -> float:
@@ -466,6 +473,10 @@ except ImportError:
             require(1 <= fid <= max(FAMILY_IDS.values()), "SLQW5_BAD_FAMILY", f"bad family_id {fid}")
             require((am & ~ATTN_MASK_VALID) == 0, "SLQW5_BAD_ATTN_MASK", f"bad attn_mask 0x{am:x}")
             require(0 <= ssm <= 2 and 1 <= act <= 4 and vals[38] == b"\x00" * 60, "SLQW5_BAD_HEADER", "invalid v5 fields")
+            if fid == FAMILY_IDS["eka1_mla_latent_moe"] or (am & ATTN_MASK_MLA) != 0:
+                req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
+                require((am & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{am:x} must set 0x25")
+                require(int(vals[37]) > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {int(vals[37])}")
             v5_ext = {
                 "family_id": fid, "attn_mask": am, "ssm_kind": ssm, "ffn_act": act,
                 "n_global_attn_layers": int(vals[34]), "n_ssm_layers": int(vals[35]),
@@ -498,6 +509,10 @@ except ImportError:
         require(1 <= family_id <= max(FAMILY_IDS.values()), "SLQW5_BAD_FAMILY", f"bad family_id={family_id}")
         require((attn_mask & ~ATTN_MASK_VALID) == 0, "SLQW5_BAD_ATTN_MASK", f"bad attn_mask={attn_mask}")
         require(0 <= ssm_kind <= 2 and 1 <= ffn_act <= 4, "SLQW5_BAD_HEADER", "bad ssm/act")
+        if family_id == FAMILY_IDS["eka1_mla_latent_moe"] or (attn_mask & ATTN_MASK_MLA) != 0:
+            req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
+            require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
+            require(global_head_dim > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {global_head_dim}")
         a = dict(arch or {})
         sku_name = {1: "B1", 2: "B2", 3: "B2-Max"}.get(sku_id, "B2")
         manifest_obj: dict[str, Any] = {
@@ -588,7 +603,8 @@ HF_JOB_PRICE_PER_HR: dict[str, Fraction] = {
     "h200": Fraction(5, 1),           # $5.00/hr
 }
 CORE8F_BUDGET_CAP_USD = Fraction(2999, 100)  # <= $29.99 (exact $29.985)
-FULL10_BUDGET_CAP_USD = Fraction(3961, 100)  # <= $39.61 (exact $39.610)
+FULL10_BUDGET_CAP_USD = Fraction(3961, 100)  # <= $39.61 (exact $39.610; 10-spec baseline)
+FULL11_BUDGET_CAP_USD = Fraction(2173, 50)   # <= $43.46 (exact $43.460; 11 specs / 10 family IDs)
 PHASE1_HARD_BUDGET_CAP_USD = Fraction(60, 1)
 
 ENERGY_DISCLAIMER_VERBATIM = (
@@ -689,7 +705,7 @@ class ModelFamilySpec:
     family_id: int
     repo_id: str
     pinned_sha: str  # Exact 40-char upstream Hub commit SHA
-    status: str  # "PHASE1_CORE" or "PHASE1_SIBLING"
+    status: str  # "PHASE1_CORE", "PHASE1_SIBLING", or "PHASE1_EXTENSION"
     license: str
     license_name: str | None
     gated: bool
@@ -736,6 +752,7 @@ class ModelFamilySpec:
     hf_job_stage2_hours_num: int = 0
     hf_job_stage2_hours_den: int = 1
     moe_intermediate_size: int = 0
+    params_fp32_raw: int = 0
     notes: str = ""
 
 
@@ -946,6 +963,28 @@ PHASE1_FAMILIES: tuple[ModelFamilySpec, ...] = (
         n_ssm_layers=48,
         notes="48 GDN + 16 GQA formal prover packed at 2.0625 bpw (per-128 scale) with vision tower stripped.",
     ),
+    ModelFamilySpec(
+        slug="silieka1_26b_v2", family_name="SiliEKA-1 26B v2", family_id=FAMILY_IDS["eka1_mla_latent_moe"],
+        repo_id="soketlabs/EKA-1", pinned_sha="f563592e4ddbbdb1ec87258392860a3d52348caf", status="PHASE1_EXTENSION",
+        license="apache-2.0", license_name=None, gated=False, is_moe=True,
+        num_layers=52, hidden_size=2688, vocab_size=256000, num_experts=128, top_k=6, vram_hot_experts=128,
+        params_total=26_300_483_392, params_stripped_vis_mtp=1_028_334_208,
+        params_embed_cpu=688_128_000, params_lm_head=688_128_000,
+        params_dense_sensitive=1_855_856_640, params_dense_mlp=0,
+        params_moe_routed=22_031_106_048, params_ple_cpu=0,
+        linear_gcd=64, codec_sensitive="E8_H64", codec_mlp="E8_H64",
+        codec_moe="D4_SHIFT256_H64", codec_lm_head="E8_H64",
+        n_global_attn_layers=6, global_kv_heads=1, global_head_dim=320, global_k_eq_v=True,
+        n_swa_layers=0, swa_kv_heads=0, swa_head_dim=0, swa_window=0,
+        kv_mode="nvfp4", extra_kv_bytes_per_tok=0, const_recurrent_state_bytes=49_930_240,
+        gpu_ple_cache_bytes=0, ple_cpu_bytes_v2=0, target_ctx_tokens=65536,
+        required_adapters=("A2_Mamba2_SplitInProj", "A3_MLA_320Elem_YaRN_AbsorbedKV", "LatentMoE_2688_1344_FP32Router"),
+        hf_job_flavor="rtx-pro-6000", hf_job_hours_num=7, hf_job_hours_den=5,
+        n_ssm_layers=23,
+        moe_intermediate_size=1856,
+        params_fp32_raw=8_930_496,
+        notes="23 Mamba-2 + 23 LatentMoE (128/128 VRAM hot, BF16->FP32_RAW router upcast) + 6 absorbed MLA (320-elem KV, NVFP4 64K).",
+    ),
 )
 
 SLUG_TO_SPEC: dict[str, ModelFamilySpec] = {s.slug: s for s in PHASE1_FAMILIES}
@@ -1051,6 +1090,7 @@ def compute_exact_budget(spec: ModelFamilySpec, *, ctx_tokens: int | None = None
     gpu_sens = _ceil_mul_frac(spec.params_dense_sensitive, CODEC_RATES[spec.codec_sensitive][0])
     gpu_mlp = _ceil_mul_frac(spec.params_dense_mlp, CODEC_RATES[spec.codec_mlp][0])
     gpu_lmh = _ceil_mul_frac(spec.params_lm_head, CODEC_RATES[spec.codec_lm_head][0])
+    gpu_raw = _ceil_mul_frac(spec.params_fp32_raw, CODEC_RATES["FP32_RAW"][0])
     if spec.is_moe and spec.num_experts > 0:
         require(0 <= spec.vram_hot_experts <= spec.num_experts, "BAD_HOT_SPLIT", spec.slug)
         moe_tot = _ceil_mul_frac(spec.params_moe_routed, CODEC_RATES[spec.codec_moe][0])
@@ -1058,7 +1098,7 @@ def compute_exact_budget(spec: ModelFamilySpec, *, ctx_tokens: int | None = None
         cpu_moe = moe_tot - gpu_moe
     else:
         gpu_moe, cpu_moe = 0, 0
-    gpu_weights = gpu_sens + gpu_mlp + gpu_moe + gpu_lmh
+    gpu_weights = gpu_sens + gpu_mlp + gpu_moe + gpu_lmh + gpu_raw
 
     kv_bpe = KV_BYTES_PER_ELEM[spec.kv_mode]
     g_el = spec.n_global_attn_layers * spec.global_kv_heads * spec.global_head_dim * (1 if spec.global_k_eq_v else 2)
@@ -1129,7 +1169,7 @@ def compute_cost_summary(*, include_siblings: bool = True) -> dict[str, Any]:
             "fits_8gb_vram": b["fits_8gb_vram"],
             "fits_31gb_ram": b["fits_31gb_ram"],
         })
-    cap = FULL10_BUDGET_CAP_USD if include_siblings else CORE8F_BUDGET_CAP_USD
+    cap = FULL11_BUDGET_CAP_USD if include_siblings else CORE8F_BUDGET_CAP_USD
     require(total_usd <= cap and total_usd <= PHASE1_HARD_BUDGET_CAP_USD, "BUDGET_CAP_EXCEEDED",
             f"timeout-ceiling total ${float(total_usd):.2f} exceeds cap ${float(cap):.2f}")
     core_specs = [s for s in PHASE1_FAMILIES if s.status == "PHASE1_CORE"]
@@ -1139,10 +1179,11 @@ def compute_cost_summary(*, include_siblings: bool = True) -> dict[str, Any]:
     )
     return {
         "include_siblings": include_siblings,
-        "tier_label": "full10_10_specs_8_families" if include_siblings else "core8f_7_paid_specs_plus_inkling_reuse_8_families",
+        "tier_label": "full11_11_specs_10_family_ids_9_lineages" if include_siblings else "core8f_7_paid_specs_plus_inkling_reuse_8_families",
         "model_count": len(items),
         "paid_specs_count": len(items),
-        "families_covered": 8,
+        "families_covered": 9 if include_siblings else 8,
+        "family_ids_covered": len({s.family_id for s in specs}),
         "standby_zero_cost_reuse": [] if include_siblings else ["siliinkling2_mini_v2"],
         "rtx_pro_6000_hours": str(total_rtx_hrs),
         "cpu_basic_hours": str(total_cpu_basic_hrs),
@@ -3040,6 +3081,18 @@ def _select_codec_for_tensor(name: str, shape: tuple[int, ...], spec: ModelFamil
         return "FP32_RAW"
     k_dim = shape[-1]
     low = name.lower()
+    if spec.family_id == FAMILY_IDS["eka1_mla_latent_moe"]:
+        if low.endswith("word_embeddings.weight") or "embed_tokens" in low:
+            return "MXFP8_G32" if (k_dim % 32) == 0 else "FP32_RAW"
+        if low == "output_layer.weight" or low.endswith(".output_layer.weight") or "lm_head" in low:
+            return spec.codec_lm_head if (k_dim % 64) == 0 else "FP32_RAW"
+        if low.endswith(".mlp.router.weight") or low.endswith(".mlp.gate.weight"):
+            return "FP32_RAW"
+        if ".mlp.experts." in low:
+            req = CODEC_RATES[spec.codec_moe][1]
+            return spec.codec_moe if (k_dim % req) == 0 else "FP32_RAW"
+        req = CODEC_RATES[spec.codec_sensitive][1]
+        return spec.codec_sensitive if (k_dim % req) == 0 else "FP32_RAW"
     if "ple_embedding" in low or "ngram_embedding" in low:
         # Qwen4 20.48B PLE n-gram tables route to 2.125 bpw D4_SHIFT256_H64 (5,440,121,856 B exact, matches sv_gather_ple_d4_cpu)
         return "D4_SHIFT256_H64" if (k_dim % 64) == 0 else "FP32_RAW"
@@ -3063,9 +3116,10 @@ def _select_codec_for_tensor(name: str, shape: tuple[int, ...], spec: ModelFamil
 
 def _pack_mxfp8_g32_py(vals: Sequence[float]) -> bytes:
     require(len(vals) % 32 == 0, "MXFP8_LEN", "length must be multiple of 32")
+    v_chk = [require_finite_float(v, "MXFP8_NAN_INPUT", "vals") for v in vals]
     out = bytearray()
-    for g in range(len(vals) // 32):
-        blk = vals[g * 32 : (g + 1) * 32]
+    for g in range(len(v_chk) // 32):
+        blk = v_chk[g * 32 : (g + 1) * 32]
         amax = max(abs(v) for v in blk)
         if amax == 0.0:
             exp_e = 127
@@ -3121,7 +3175,7 @@ def _quantize_tensor_bytes(vals: Sequence[float], codec_name: str) -> tuple[int,
 def build_v5_routing_fields(spec: ModelFamilySpec) -> dict[str, int]:
     """Single canonical `.slqw v5` routing-metadata builder (unified across all packers)."""
     ssm_kind = (
-        SSM_KIND_IDS["mamba2"] if spec.family_id == FAMILY_IDS["nemotron_h_moe"]
+        SSM_KIND_IDS["mamba2"] if spec.family_id in (FAMILY_IDS["nemotron_h_moe"], FAMILY_IDS["eka1_mla_latent_moe"])
         else (SSM_KIND_IDS["gdn"] if spec.family_id in (FAMILY_IDS["qwen4_moe"], FAMILY_IDS["goedel_gdn_dense"])
               else SSM_KIND_IDS["none"])
     )
@@ -3137,6 +3191,7 @@ def build_v5_routing_fields(spec: ModelFamilySpec) -> dict[str, int]:
         | (ATTN_MASK_K_EQ_V if spec.global_k_eq_v else 0)
         | (ATTN_MASK_KBIAS_SINK if spec.family_id == FAMILY_IDS["gpt_oss_moe"] else 0)
         | (ATTN_MASK_NOPE if spec.family_id == FAMILY_IDS["muse_glimmer_dense"] else 0)
+        | (ATTN_MASK_MLA if spec.family_id == FAMILY_IDS["eka1_mla_latent_moe"] else 0)
     )
     require((attn_mask & ~ATTN_MASK_VALID) == 0, "SLQW5_BAD_ATTN_MASK", f"invalid attn_mask 0x{attn_mask:x}")
     return {
@@ -3549,7 +3604,10 @@ def validate_lora_sidecar_contract(
             not (
                 low_t == "lm_head.weight"
                 or low_t.endswith(".lm_head.weight")
+                or low_t == "output_layer.weight"
+                or low_t.endswith(".output_layer.weight")
                 or low_t.endswith("embed_tokens.weight")
+                or low_t.endswith("word_embeddings.weight")
                 or low_t.endswith(".embed.weight")
                 or "ple_embedding" in low_t
                 or "ngram_embedding" in low_t
@@ -4260,6 +4318,83 @@ def run_live_pack(
 
         # 5. Stream-assemble verified .slqw v5 container directly from disk payload file
         v5_fields = build_v5_routing_fields(spec)
+        extra_manifest: dict[str, Any] = {
+            "slug": spec.slug,
+            "base_model": spec.repo_id,
+            "base_model_sha": spec.pinned_sha,
+            "license": spec.license,
+            "license_name": spec.license_name,
+        }
+        if spec.family_id == FAMILY_IDS["eka1_mla_latent_moe"]:
+            raw_ri = cfg_obj.get("rotary_interleaved", False)
+            rotary_interleaved = require_exact_bool(raw_ri, "BAD_CONFIG", "rotary_interleaved")
+            kv_lora_rank = require_exact_int(cfg_obj.get("kv_lora_rank", 256), "BAD_CONFIG", "kv_lora_rank")
+            qk_rope_hd = require_exact_int(cfg_obj.get("qk_rope_head_dim", 64), "BAD_CONFIG", "qk_rope_head_dim")
+            qk_nope_hd = require_exact_int(cfg_obj.get("qk_nope_head_dim", 128), "BAD_CONFIG", "qk_nope_head_dim")
+            q_lora_rank = require_exact_int(cfg_obj.get("q_lora_rank", 512), "BAD_CONFIG", "q_lora_rank")
+            v_hd = require_exact_int(cfg_obj.get("v_head_dim", 128), "BAD_CONFIG", "v_head_dim")
+            mla_g_hd = kv_lora_rank + qk_rope_hd
+            require(kv_lora_rank > 0 and qk_rope_hd > 0 and mla_g_hd > 0, "BAD_CONFIG", "invalid MLA dims")
+            v5_fields = dict(v5_fields)
+            v5_fields["global_head_dim"] = mla_g_hd
+            extra_manifest["mla_ext"] = {
+                "q_lora_rank": q_lora_rank,
+                "kv_lora_rank": kv_lora_rank,
+                "qk_nope_head_dim": qk_nope_hd,
+                "qk_rope_head_dim": qk_rope_hd,
+                "q_head_dim": qk_nope_hd + qk_rope_hd,
+                "v_head_dim": v_hd,
+                "global_kv_heads": 1,
+                "global_head_dim": mla_g_hd,
+                "global_k_eq_v": True,
+                "rotary_interleaved": rotary_interleaved,
+                "rope_theta": float(cfg_obj.get("rope_theta", 10000.0)),
+                "rope_scaling": cfg_obj.get("rope_scaling") if isinstance(cfg_obj.get("rope_scaling"), dict) else {},
+                "recommended_64k_kv_mode": "nvfp4",
+            }
+            n_sh_exp = require_exact_int(cfg_obj.get("n_shared_experts", 2), "BAD_CONFIG", "n_shared_experts")
+            moe_inter_val = int(arch_meta["moe_intermediate_size"])
+            sh_inter_default = n_sh_exp * moe_inter_val if moe_inter_val > 0 else 3712
+            extra_manifest["latent_moe_ext"] = {
+                "hidden_size": int(arch_meta["hidden_size"]),
+                "moe_latent_size": require_exact_int(cfg_obj.get("moe_latent_size", 1344), "BAD_CONFIG", "moe_latent_size"),
+                "n_routed_experts": int(arch_meta["num_experts"]),
+                "num_experts_per_tok": int(arch_meta["top_k"]),
+                "n_shared_experts": n_sh_exp,
+                "moe_intermediate_size": moe_inter_val,
+                "shared_intermediate_size": require_exact_int(
+                    cfg_obj.get("moe_shared_expert_intermediate_size", sh_inter_default),
+                    "BAD_CONFIG",
+                    "shared_intermediate_size",
+                ),
+                "router_weight_upstream_dtype": "BF16",
+                "router_weight_codec": "FP32_RAW",
+                "router_weight_promotion": "BF16_to_FP32_RAW_lossless_upcast",
+                "router_bias_upstream_dtype": "F32",
+                "router_bias_codec": "FP32_RAW",
+                "upstream_config_has_moe_router_dtype": "moe_router_dtype" in cfg_obj,
+            }
+            extra_manifest["mamba2_ext"] = {
+                "split_in_proj_layout": ["z", "x", "B", "C", "dt"],
+                "mamba_num_heads": require_exact_int(cfg_obj.get("mamba_num_heads", 64), "BAD_CONFIG", "mamba_num_heads"),
+                "mamba_head_dim": require_exact_int(cfg_obj.get("mamba_head_dim", 64), "BAD_CONFIG", "mamba_head_dim"),
+                "mamba_state_dim": require_exact_int(
+                    cfg_obj.get("mamba_state_dim", cfg_obj.get("ssm_state_size", 128)),
+                    "BAD_CONFIG",
+                    "mamba_state_dim",
+                ),
+                "mamba_num_groups": require_exact_int(
+                    cfg_obj.get("mamba_num_groups", cfg_obj.get("n_groups", 8)),
+                    "BAD_CONFIG",
+                    "mamba_num_groups",
+                ),
+                "mamba_d_conv": require_exact_int(
+                    cfg_obj.get("mamba_d_conv", cfg_obj.get("conv_kernel", 4)),
+                    "BAD_CONFIG",
+                    "mamba_d_conv",
+                ),
+            }
+            extra_manifest["header_contract"] = dict(v5_fields)
         write_res = write_slqw5_from_payload_file_py(
             archive_path,
             payload_tmp_path,
@@ -4278,13 +4413,7 @@ def run_live_pack(
             arch=arch_meta,
             routed_vram_experts=spec.vram_hot_experts if spec.is_moe else 0,
             routed_cpu_experts=(spec.num_experts - spec.vram_hot_experts) if spec.is_moe else 0,
-            extra_manifest={
-                "slug": spec.slug,
-                "base_model": spec.repo_id,
-                "base_model_sha": spec.pinned_sha,
-                "license": spec.license,
-                "license_name": spec.license_name,
-            },
+            extra_manifest=extra_manifest,
         )
         # Remove payload temp file immediately after atomic archive assembly
         if payload_tmp_path.exists():
@@ -5631,7 +5760,8 @@ def launch_hf_jobs_batch(
     # Exact timeout-inclusive worst-case cost ceiling (0 unpriced buffer!)
     total_cost = sum((spec_exact_cost_usd(s) for s in specs), Fraction(0, 1))
     all_core = all(s.status == "PHASE1_CORE" for s in specs)
-    tier_cap = CORE8F_BUDGET_CAP_USD if all_core else FULL10_BUDGET_CAP_USD
+    has_ext = any(s.status == "PHASE1_EXTENSION" for s in specs)
+    tier_cap = CORE8F_BUDGET_CAP_USD if all_core else (FULL11_BUDGET_CAP_USD if has_ext else FULL10_BUDGET_CAP_USD)
     eff_cap = min(tier_cap, PHASE1_HARD_BUDGET_CAP_USD)
     if max_total_budget_usd is not None:
         eff_cap = min(eff_cap, max_total_budget_usd)
@@ -5779,7 +5909,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--live-pack", action="store_true")
     parser.add_argument("--live-stage2-verify", "--live-verify-promote", dest="live_stage2_verify", action="store_true",
                         help="Stage-2 cpu-basic archive/manifest/SHA256SUMS/zero-shot SQNR verify & promotion (HF Jobs ONLY)")
-    parser.add_argument("--live-batch", default="", choices=("", "core8", "full10"))
+    parser.add_argument("--live-batch", default="", choices=("", "core8", "full10", "full11"))
     parser.add_argument("--confirm-paid-run", action="store_true")
     parser.add_argument("--core-only", action="store_true")
     parser.add_argument("--namespace", default="M-Labs", help="Target Hugging Face user or organisation namespace")
@@ -5847,8 +5977,12 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if args.live_batch:
         max_b = Fraction(args.max_budget_usd) if args.max_budget_usd else None
-        only_core = args.live_batch == "core8"
-        slugs = [s.slug for s in PHASE1_FAMILIES if (not only_core or s.status == "PHASE1_CORE")]
+        if args.live_batch == "core8":
+            slugs = [s.slug for s in PHASE1_FAMILIES if s.status == "PHASE1_CORE"]
+        elif args.live_batch == "full10":
+            slugs = [s.slug for s in PHASE1_FAMILIES if s.status != "PHASE1_EXTENSION"]
+        else:
+            slugs = [s.slug for s in PHASE1_FAMILIES]
         res = launch_hf_jobs_batch(
             slugs,
             namespace=args.namespace,

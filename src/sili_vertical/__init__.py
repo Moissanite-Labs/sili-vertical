@@ -9,4 +9,5 @@ __all__ = [
     "tensor_tile_ic",
     "slqw4_native_runtime",
     "v5_hf_packer",
+    "eka1_adapter",
 ]

@@ -480,9 +480,10 @@ static int test_kernels_and_center2(void) {
     return 0;
 }
 
-static int build_temp_slqw5(
+static int build_temp_slqw5_ext(
     const char *path, const uint8_t *payload, size_t payload_len,
-    uint32_t family_id, uint32_t attn_mask, uint32_t ssm_kind, uint32_t ffn_act) {
+    uint32_t family_id, uint32_t attn_mask, uint32_t ssm_kind, uint32_t ffn_act,
+    uint32_t n_global_attn_layers, uint32_t n_ssm_layers, uint32_t swa_window, uint32_t global_head_dim) {
     const char *manifest = "{\"schema\":\"sili_vertical_universal.v5\",\"tensors\":[]}";
     size_t mlen = strlen(manifest);
     uint64_t m_off = SV_SLQW_HEADER_SIZE;
@@ -509,10 +510,10 @@ static int build_temp_slqw5(
     write_u32_le(buf + 168, attn_mask);
     write_u32_le(buf + 172, ssm_kind);
     write_u32_le(buf + 176, ffn_act);
-    write_u32_le(buf + 180, 10U);
-    write_u32_le(buf + 184, 0U);
-    write_u32_le(buf + 188, 1024U);
-    write_u32_le(buf + 192, 512U);
+    write_u32_le(buf + 180, n_global_attn_layers);
+    write_u32_le(buf + 184, n_ssm_layers);
+    write_u32_le(buf + 188, swa_window);
+    write_u32_le(buf + 192, global_head_dim);
     memcpy(buf + m_off, manifest, mlen);
     if (payload_len > 0) memcpy(buf + p_off, payload, payload_len);
     int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW | O_CLOEXEC, 0600);
@@ -523,15 +524,29 @@ static int build_temp_slqw5(
     return (w == (ssize_t)total) ? 0 : -1;
 }
 
+static int build_temp_slqw5(
+    const char *path, const uint8_t *payload, size_t payload_len,
+    uint32_t family_id, uint32_t attn_mask, uint32_t ssm_kind, uint32_t ffn_act) {
+    return build_temp_slqw5_ext(
+        path, payload, payload_len, family_id, attn_mask, ssm_kind, ffn_act,
+        10U, 0U, 1024U, 512U);
+}
+
 static int test_v5_container_and_adapters_a1_a4(void) {
     /* 1. .slqw v5 header parse + invalid metadata fail-closed checks */
     char tmpl[] = "/tmp/sv_v5_XXXXXX";
     char *dir = mkdtemp(tmpl);
     if (dir == NULL) return fail_msg("mkdtemp v5 failed");
-    char p_ok[256], p_bad_fam[256], p_bad_res[256];
+    char p_ok[256], p_eka1[256], p_bad_fam[256], p_bad_fam11[256], p_bad_res[256];
+    char p_bad_mask[256], p_bad_mla_mask[256], p_bad_mla_ghd[256];
     snprintf(p_ok, sizeof(p_ok), "%s/ok_v5.slqw", dir);
+    snprintf(p_eka1, sizeof(p_eka1), "%s/eka1_v5.slqw", dir);
     snprintf(p_bad_fam, sizeof(p_bad_fam), "%s/bad_fam.slqw", dir);
+    snprintf(p_bad_fam11, sizeof(p_bad_fam11), "%s/bad_fam11.slqw", dir);
     snprintf(p_bad_res, sizeof(p_bad_res), "%s/bad_res.slqw", dir);
+    snprintf(p_bad_mask, sizeof(p_bad_mask), "%s/bad_mask.slqw", dir);
+    snprintf(p_bad_mla_mask, sizeof(p_bad_mla_mask), "%s/bad_mla_mask.slqw", dir);
+    snprintf(p_bad_mla_ghd, sizeof(p_bad_mla_ghd), "%s/bad_mla_ghd.slqw", dir);
     uint8_t pay[128];
     for (size_t i = 0; i < sizeof(pay); ++i) pay[i] = (uint8_t)(i ^ 0x5AU);
     if (build_temp_slqw5(p_ok, pay, sizeof(pay), SV_FAMILY_GEMMA4_DENSE,
@@ -548,10 +563,31 @@ static int test_v5_container_and_adapters_a1_a4(void) {
     }
     sv_slqw_close(&mm);
 
+    /* EKA-1 A3-MLA + LatentMoE + Mamba-2 (family_id=10, attn_mask=0x25, global_head_dim=320) */
+    const uint32_t eka1_mask = SV_ATTN_MASK_GLOBAL | SV_ATTN_MASK_K_EQ_V | SV_ATTN_MASK_MLA;
+    if (build_temp_slqw5_ext(p_eka1, pay, sizeof(pay), SV_FAMILY_EKA1_MLA_LATENT_MOE,
+                             eka1_mask, SV_SSM_MAMBA2, SV_ACT_SILU, 6U, 23U, 0U, 320U) != 0) {
+        return fail_msg("build_temp_slqw5_ext eka1 failed");
+    }
+    if (sv_slqw_open(p_eka1, &mm) != SV_OK) return fail_msg("open v5 eka1 failed");
+    if (mm.hdr.version != SV_SLQW_VERSION_V5 || mm.hdr.family_id != SV_FAMILY_EKA1_MLA_LATENT_MOE ||
+        mm.hdr.attn_mask != 0x25U || mm.hdr.ssm_kind != SV_SSM_MAMBA2 || mm.hdr.ffn_act != SV_ACT_SILU ||
+        mm.hdr.n_global_attn_layers != 6U || mm.hdr.n_ssm_layers != 23U ||
+        mm.hdr.swa_window != 0U || mm.hdr.global_head_dim != 320U) {
+        sv_slqw_close(&mm);
+        return fail_msg("v5 eka1 header routing fields mismatch");
+    }
+    sv_slqw_close(&mm);
+
     if (build_temp_slqw5(p_bad_fam, pay, sizeof(pay), 99U, SV_ATTN_MASK_GLOBAL, SV_SSM_NONE, SV_ACT_SILU) != 0) {
         return fail_msg("build bad_fam failed");
     }
     if (sv_slqw_open(p_bad_fam, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 bad family_id not rejected");
+
+    if (build_temp_slqw5(p_bad_fam11, pay, sizeof(pay), 11U, SV_ATTN_MASK_GLOBAL, SV_SSM_NONE, SV_ACT_SILU) != 0) {
+        return fail_msg("build bad_fam11 failed");
+    }
+    if (sv_slqw_open(p_bad_fam11, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 family_id=11 (> SV_FAMILY_MAX=10) not rejected");
 
     if (build_temp_slqw5(p_bad_res, pay, sizeof(pay), SV_FAMILY_NEMOTRON_H_MOE, SV_ATTN_MASK_GLOBAL, SV_SSM_MAMBA2, SV_ACT_RELU2) != 0) {
         return fail_msg("build bad_res v5 failed");
@@ -563,14 +599,30 @@ static int test_v5_container_and_adapters_a1_a4(void) {
         close(fd);
     }
     if (sv_slqw_open(p_bad_res, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 nonzero reserved byte not rejected");
-    /* Undefined bit 5 (0x20) in attn_mask must fail closed */
-    char p_bad_mask[256];
-    snprintf(p_bad_mask, sizeof(p_bad_mask), "%s/bad_mask.slqw", dir);
-    if (build_temp_slqw5(p_bad_mask, pay, sizeof(pay), SV_FAMILY_GEMMA4_DENSE, 0x20U, SV_SSM_NONE, SV_ACT_GEGLU) != 0) {
+
+    /* Undefined bit 6 (0x40) in attn_mask must fail closed */
+    if (build_temp_slqw5(p_bad_mask, pay, sizeof(pay), SV_FAMILY_GEMMA4_DENSE, 0x40U, SV_SSM_NONE, SV_ACT_GEGLU) != 0) {
         return fail_msg("build bad_mask v5 failed");
     }
-    if (sv_slqw_open(p_bad_mask, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 attn_mask bit5 (0x20) not rejected");
-    unlink(p_ok); unlink(p_bad_fam); unlink(p_bad_res); unlink(p_bad_mask); rmdir(dir);
+    if (sv_slqw_open(p_bad_mask, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 attn_mask bit6 (0x40) not rejected");
+
+    /* MLA archive missing K_EQ_V bit (0x21 = 33 instead of 0x25 = 37) must fail closed */
+    if (build_temp_slqw5_ext(p_bad_mla_mask, pay, sizeof(pay), SV_FAMILY_EKA1_MLA_LATENT_MOE,
+                             SV_ATTN_MASK_GLOBAL | SV_ATTN_MASK_MLA, SV_SSM_MAMBA2, SV_ACT_SILU,
+                             6U, 23U, 0U, 320U) != 0) {
+        return fail_msg("build bad_mla_mask v5 failed");
+    }
+    if (sv_slqw_open(p_bad_mla_mask, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 MLA attn_mask=0x21 (missing K_EQ_V) not rejected");
+
+    /* MLA archive with zero global_head_dim must fail closed */
+    if (build_temp_slqw5_ext(p_bad_mla_ghd, pay, sizeof(pay), SV_FAMILY_EKA1_MLA_LATENT_MOE,
+                             eka1_mask, SV_SSM_MAMBA2, SV_ACT_SILU, 6U, 23U, 0U, 0U) != 0) {
+        return fail_msg("build bad_mla_ghd v5 failed");
+    }
+    if (sv_slqw_open(p_bad_mla_ghd, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 MLA global_head_dim=0 not rejected");
+
+    unlink(p_ok); unlink(p_eka1); unlink(p_bad_fam); unlink(p_bad_fam11);
+    unlink(p_bad_res); unlink(p_bad_mask); unlink(p_bad_mla_mask); unlink(p_bad_mla_ghd); rmdir(dir);
 
     /* 2. Adapter A1: GeGLU, ReLU^2, ClampedSwiGLU, Logit Softcap + NaN/param guards */
     float g[4] = {-2.0f, 0.0f, 1.5f, 10.0f};

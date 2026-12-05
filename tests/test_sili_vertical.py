@@ -64,6 +64,7 @@ from sili_vertical.codecs_ref import (  # noqa: E402
     ATTN_MASK_GLOBAL,
     ATTN_MASK_K_EQ_V,
     ATTN_MASK_KBIAS_SINK,
+    ATTN_MASK_MLA,
     ATTN_MASK_NOPE,
     ATTN_MASK_SWA,
     BANNED_OPERATORS,
@@ -115,6 +116,7 @@ from sili_vertical.v5_hf_packer import (  # noqa: E402
     CORE8F_BUDGET_CAP_USD,
     ENERGY_DISCLAIMER_VERBATIM,
     FULL10_BUDGET_CAP_USD,
+    FULL11_BUDGET_CAP_USD,
     HF_JOB_PRICE_PER_HR,
     MAX_SAFETENSORS_SHARD_BYTES,
     MAX_SLQW_ARCHIVE_BYTES,
@@ -136,6 +138,7 @@ from sili_vertical.v5_hf_packer import (  # noqa: E402
     build_hf_job_command,
     build_v5_routing_fields,
     compute_cost_summary,
+    compute_exact_budget,
     evaluate_stage2_sqnr_gate,
     expand_plan_command_argv,
     extract_config_arch_fields,
@@ -1665,38 +1668,26 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
     rng = random.Random(20261205)
     v5_neg: list[str] = []
 
-    # 1. Backward-compatible .slqw v5 C11 mmap open across all 10 Phase-1 families + v5 header checks
+    # 1. Backward-compatible .slqw v5 C11 mmap open across all 11 Phase-1 specs (10 family IDs) + v5 header checks
     with tempfile.TemporaryDirectory(prefix="sv_v5_cpu_") as tmpdir:
         td = Path(tmpdir)
         for idx, spec in enumerate(PHASE1_FAMILIES):
             p5 = td / f"{spec.slug}.slqw"
             pay = bytes(((i * 13 + idx * 7) & 0xFF) for i in range(128))
-            ssm = SSM_KIND_IDS["mamba2"] if spec.family_id == FAMILY_IDS["nemotron_h_moe"] else (
-                SSM_KIND_IDS["gdn"] if spec.family_id in (FAMILY_IDS["qwen4_moe"], FAMILY_IDS["goedel_gdn_dense"]) else SSM_KIND_IDS["none"]
-            )
-            act = FFN_ACT_IDS["relu2"] if spec.family_id == FAMILY_IDS["nemotron_h_moe"] else (
-                FFN_ACT_IDS["gelu_pytorch_tanh"] if spec.family_id in (FAMILY_IDS["gemma4_dense"], FAMILY_IDS["gemma4_moe"]) else (
-                    FFN_ACT_IDS["clamped_swiglu"] if spec.family_id == FAMILY_IDS["gpt_oss_moe"] else FFN_ACT_IDS["silu"]
-                )
-            )
-            amask = (
-                (ATTN_MASK_GLOBAL if spec.n_global_attn_layers > 0 else 0)
-                | (ATTN_MASK_SWA if spec.n_swa_layers > 0 else 0)
-                | (ATTN_MASK_K_EQ_V if spec.global_k_eq_v else 0)
-                | (ATTN_MASK_KBIAS_SINK if spec.family_id == FAMILY_IDS["gpt_oss_moe"] else 0)
-                | (ATTN_MASK_NOPE if spec.family_id == FAMILY_IDS["muse_glimmer_dense"] else 0)
-            )
+            rf = build_v5_routing_fields(spec)
+            amask, ssm, act = rf["attn_mask"], rf["ssm_kind"], rf["ffn_act"]
             write_slqw5_archive_py(
                 p5, pay, [],
-                family_id=spec.family_id, attn_mask=amask, ssm_kind=ssm, ffn_act=act,
-                n_global_attn_layers=spec.n_global_attn_layers, n_ssm_layers=23 if ssm == 2 else 0,
-                swa_window=spec.swa_window, global_head_dim=spec.global_head_dim,
+                family_id=rf["family_id"], attn_mask=amask, ssm_kind=ssm, ffn_act=act,
+                n_global_attn_layers=rf["n_global_attn_layers"], n_ssm_layers=rf["n_ssm_layers"],
+                swa_window=rf["swa_window"], global_head_dim=rf["global_head_dim"],
             )
             hdr_py = parse_slqw_header_py(p5.read_bytes()[:256])
             with engine.open_slqw(p5) as mm:
                 mm.verify_payload_crc32()
                 require(mm.header.version == SLQW_VERSION_V5 and mm.header.family_id == spec.family_id, "V5_C11_FAM", spec.slug)
                 require(mm.header.attn_mask == amask and mm.header.ssm_kind == ssm and mm.header.ffn_act == act, "V5_C11_ROUT", spec.slug)
+                require(mm.header.global_head_dim == rf["global_head_dim"], "V5_C11_GHD", spec.slug)
                 require(hdr_py["v5_ext"]["family_id"] == spec.family_id, "V5_PY_FAM", spec.slug)
 
         # v5 header negative controls
@@ -1706,18 +1697,39 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
         p_bf = td / "bad_fam.slqw"
         p_bf.write_bytes(bytes(bad_fam))
         v5_neg.append(_expect_error("SLQW_OPEN_ERR_-8", lambda: engine.open_slqw(p_bf)))
+        # family_id=11 exceeds SV_FAMILY_MAX (10) -> fail closed in C11 & Python
+        bad_fam11 = bytearray(raw_v5)
+        bad_fam11[164:168] = (11).to_bytes(4, "little")
+        p_bf11 = td / "bad_fam11.slqw"
+        p_bf11.write_bytes(bytes(bad_fam11))
+        v5_neg.append(_expect_error("SLQW_OPEN_ERR_-8", lambda: engine.open_slqw(p_bf11)))
+        v5_neg.append(_expect_error("SLQW5_BAD_FAMILY", lambda: parse_slqw_header_py(bytes(bad_fam11[:256]))))
         bad_res5 = bytearray(raw_v5)
         bad_res5[200] = 1
         p_br = td / "bad_res5.slqw"
         p_br.write_bytes(bytes(bad_res5))
         v5_neg.append(_expect_error("SLQW_OPEN_ERR_-8", lambda: engine.open_slqw(p_br)))
-        # undefined bit 5 (0x20) in attn_mask fails closed in C11 & Python
-        bad_mask5 = bytearray(raw_v5)
-        bad_mask5[168:172] = (0x20).to_bytes(4, "little")
-        p_bm = td / "bad_mask5.slqw"
-        p_bm.write_bytes(bytes(bad_mask5))
+        # undefined bit 6 (0x40) in attn_mask fails closed in C11 & Python
+        bad_mask6 = bytearray(raw_v5)
+        bad_mask6[168:172] = (0x40).to_bytes(4, "little")
+        p_bm = td / "bad_mask6.slqw"
+        p_bm.write_bytes(bytes(bad_mask6))
         v5_neg.append(_expect_error("SLQW_OPEN_ERR_-8", lambda: engine.open_slqw(p_bm)))
-        v5_neg.append(_expect_error("SLQW5_BAD_ATTN_MASK", lambda: parse_slqw_header_py(bytes(bad_mask5[:256]))))
+        v5_neg.append(_expect_error("SLQW5_BAD_ATTN_MASK", lambda: parse_slqw_header_py(bytes(bad_mask6[:256]))))
+        # MLA archive missing K_EQ_V (0x21 instead of 0x25) or global_head_dim=0 fails closed in C11 & Python
+        raw_eka1_v5 = bytearray((td / "silieka1_26b_v2.slqw").read_bytes())
+        bad_mla_mask = bytearray(raw_eka1_v5)
+        bad_mla_mask[168:172] = (0x21).to_bytes(4, "little")
+        p_bmm = td / "bad_mla_mask.slqw"
+        p_bmm.write_bytes(bytes(bad_mla_mask))
+        v5_neg.append(_expect_error("SLQW_OPEN_ERR_-8", lambda: engine.open_slqw(p_bmm)))
+        v5_neg.append(_expect_error("SLQW5_BAD_ATTN_MASK", lambda: parse_slqw_header_py(bytes(bad_mla_mask[:256]))))
+        bad_mla_ghd = bytearray(raw_eka1_v5)
+        bad_mla_ghd[192:196] = (0).to_bytes(4, "little")
+        p_bmg = td / "bad_mla_ghd.slqw"
+        p_bmg.write_bytes(bytes(bad_mla_ghd))
+        v5_neg.append(_expect_error("SLQW_OPEN_ERR_-8", lambda: engine.open_slqw(p_bmg)))
+        v5_neg.append(_expect_error("SLQW5_BAD_HEADER", lambda: parse_slqw_header_py(bytes(bad_mla_ghd[:256]))))
 
         # 2. Adapter A1 C11 vs Python parity
         n1 = 64
@@ -1892,21 +1904,24 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
             str(c_core),
         )
         require(
-            Fraction(c_full["total_usd_exact"]) == Fraction(3961, 100)
-            and Fraction(c_full["total_usd_exact"]) <= FULL10_BUDGET_CAP_USD <= PHASE1_HARD_BUDGET_CAP_USD
-            and c_full["total_cents"] == 3961
+            Fraction(c_full["total_usd_exact"]) == Fraction(2173, 50)
+            and Fraction(c_full["total_usd_exact"]) <= FULL11_BUDGET_CAP_USD <= PHASE1_HARD_BUDGET_CAP_USD
+            and FULL10_BUDGET_CAP_USD == Fraction(3961, 100)
+            and c_full["total_cents"] == 4346
             and c_full["cpu_basic_hours"] == "1"
             and c_full["h200_hours"] == "0",
             "FULL_BUDGET",
             str(c_full),
         )
-        # Explicit tier_label, paid_specs_count=7, families_covered=8, standby_zero_cost_reuse
+        # Explicit tier_label, paid_specs_count=7/11, families_covered=8/9, standby_zero_cost_reuse
         require(
             c_core["tier_label"] == "core8f_7_paid_specs_plus_inkling_reuse_8_families"
             and c_core["paid_specs_count"] == 7
             and c_core["families_covered"] == 8
             and c_core["standby_zero_cost_reuse"] == ["siliinkling2_mini_v2"]
-            and c_full["tier_label"] == "full10_10_specs_8_families",
+            and c_full["tier_label"] == "full11_11_specs_10_family_ids_9_lineages"
+            and c_full["families_covered"] == 9
+            and c_full["family_ids_covered"] == 10,
             "CHK_COST_META",
             f"core={c_core}, full={c_full}",
         )
@@ -1918,8 +1933,8 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
             and len(c_core["items"]) == 7
             and c_full["headroom_usd_exact"] == "0"
             and c_full["tier_headroom_usd_exact"] == "0"
-            and c_full["hard_cap_headroom_usd_exact"] == "2039/100"
-            and len(c_full["items"]) == 10,
+            and c_full["hard_cap_headroom_usd_exact"] == "827/50"
+            and len(c_full["items"]) == 11,
             "CHK_COST_SCHEMA",
             f"core={c_core}, full={c_full}",
         )
@@ -1967,6 +1982,24 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
         require(exp_argv == ["hf", "jobs", "uv", "run", "--", "/tmp/h_test/x/p.py", "/tmp/h_test/y"], "CHK_EXPAND", str(exp_argv))
         muse_spec = next(s for s in PHASE1_FAMILIES if s.slug == "silimuse_30b_v2")
         require(bool(build_v5_routing_fields(muse_spec)["attn_mask"] & ATTN_MASK_NOPE), "CHK_MUSE_NOPE", "missing NOPE bit")
+        eka1_spec = next(s for s in PHASE1_FAMILIES if s.slug == "silieka1_26b_v2")
+        eka1_rf = build_v5_routing_fields(eka1_spec)
+        eka1_bd = compute_exact_budget(eka1_spec)
+        require(
+            eka1_rf["family_id"] == FAMILY_IDS["eka1_mla_latent_moe"] == 10
+            and eka1_rf["attn_mask"] == (ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA) == 0x25
+            and eka1_rf["ssm_kind"] == SSM_KIND_IDS["mamba2"]
+            and eka1_rf["global_head_dim"] == 320
+            and eka1_bd["total_vram_bytes"] == 7_667_264_384
+            and eka1_bd["host_ram_bytes"] == 1_246_502_912
+            and eka1_bd["global_kv_bytes_per_tok"] == 1080
+            and _select_codec_for_tensor("model.decoder.layers.1.mlp.router.weight", (128, 2688), eka1_spec) == "FP32_RAW"
+            and _select_codec_for_tensor("model.decoder.layers.1.mlp.experts.0.linear_fc2.weight", (1344, 2688), eka1_spec) == "D4_SHIFT256_H64"
+            and _select_codec_for_tensor("model.embedding.word_embeddings.weight", (256000, 2688), eka1_spec) == "MXFP8_G32"
+            and _select_codec_for_tensor("output_layer.weight", (256000, 2688), eka1_spec) == "E8_H64",
+            "CHK_EKA1_ROUTING_BUDGET",
+            f"rf={eka1_rf}, bd={eka1_bd}",
+        )
 
         # Qwen4 PLE tables MUST route to D4_SHIFT256_H64 (2.125 bpw, NOT E8_H64 4.125 bpw!), matching exact 5,440,121,856 B!
         qwen4_spec = next(s for s in PHASE1_FAMILIES if s.slug == "siliqwen4_v2_b2pro")
@@ -2203,6 +2236,80 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
             require(13.0 <= mxf_ratio <= 19.0, "CHK_MXFP8_RATIO", f"expected ~16.0x ratio from UE8M0 scale, got {mxf_ratio}")
         s_ver = verify_slqw_file_streaming(arc_p)
         require(s_ver["verified"] is True and s_ver["archive_sha256"] == lp_res["archive_sha256"], "CHK_STREAM_VER", str(s_ver))
+
+        # Mocked EKA-1 (A3-MLA + LatentMoE + Mamba-2) live-pack -> C11 Slqw5ArchiveLoader roundtrip
+        eka1_src = td / "mock_eka1_src"
+        eka1_src.mkdir()
+        (eka1_src / "config.json").write_text(json.dumps({
+            "architectures": ["EkaV1ForCausalLM"],
+            "model_type": "eka_v1",
+            "num_hidden_layers": 52,
+            "hidden_size": 128,
+            "vocab_size": 64,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "n_shared_experts": 2,
+            "moe_latent_size": 64,
+            "moe_intermediate_size": 64,
+            "q_lora_rank": 64,
+            "kv_lora_rank": 256,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "rotary_interleaved": False,
+            "mamba_num_heads": 64,
+            "mamba_head_dim": 64,
+            "mamba_state_dim": 128,
+            "mamba_num_groups": 8,
+            "mamba_d_conv": 4,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+        }), encoding="utf-8")
+        (eka1_src / "tokenizer.json").write_text(_mock_tok_json, encoding="utf-8")
+        eka1_tensors = [
+            ("model.embedding.word_embeddings.weight", "F32", [64, 128], struct.pack(f"<{64 * 128}f", *[rng.uniform(-0.2, 0.2) for _ in range(64 * 128)])),
+            ("output_layer.weight", "F32", [64, 128], struct.pack(f"<{64 * 128}f", *[rng.uniform(-0.2, 0.2) for _ in range(64 * 128)])),
+            ("model.decoder.layers.1.mlp.router.weight", "F32", [4, 128], struct.pack(f"<{4 * 128}f", *[rng.uniform(-0.2, 0.2) for _ in range(4 * 128)])),
+            ("model.decoder.layers.1.mlp.experts.0.linear_fc2.weight", "F32", [64, 64], struct.pack(f"<{64 * 64}f", *[rng.uniform(-0.2, 0.2) for _ in range(64 * 64)])),
+            ("model.decoder.layers.5.self_attention.linear_kv_down_proj.weight", "F32", [320, 128], struct.pack(f"<{320 * 128}f", *[rng.uniform(-0.2, 0.2) for _ in range(320 * 128)])),
+            ("mtp.layers.0.eh_proj.weight", "F32", [128, 256], struct.pack(f"<{128 * 256}f", *[0.01] * (128 * 256))),
+        ]
+        e_hdr: dict[str, Any] = {}
+        e_body = bytearray()
+        for ename, edt, esh, eraw in eka1_tensors:
+            s0_e = len(e_body)
+            e_body.extend(eraw)
+            e_hdr[ename] = {"dtype": edt, "shape": esh, "data_offsets": [s0_e, len(e_body)]}
+        e_hb = canonical_json_bytes(e_hdr)
+        (eka1_src / "model.safetensors").write_bytes(struct.pack("<Q", len(e_hb)) + e_hb + bytes(e_body))
+        eka1_out = td / "mock_eka1_out"
+        lp_eka1 = run_live_pack(
+            slug="silieka1_26b_v2", model_dir=eka1_src, out_dir=eka1_out, namespace="example-org",
+            confirm_paid_run=True, prefer_torch=False, env={"HF_JOB_ID": "job-eka1-mock"},
+        )
+        require(
+            lp_eka1["hygiene"]["leaks"] == 0 and lp_eka1["hygiene"]["prose_hygiene_clean"] is True
+            and lp_eka1["stripped_tensors"] == 1 and lp_eka1["tensor_count"] == 5,
+            "CHK_EKA1_PACK",
+            str(lp_eka1),
+        )
+        with Slqw5ArchiveLoader(eka1_out / "silieka1_26b_v2.slqw", engine=engine) as eka1_ldr:
+            erd = eka1_ldr.routing_descriptor()
+            require(
+                erd["version"] == SLQW_VERSION_V5
+                and erd["v5_ext"]["family_id"] == 10
+                and erd["v5_ext"]["attn_mask"] == 0x25
+                and erd["v5_ext"]["global_head_dim"] == 320
+                and erd["mla_ext"]["global_kv_heads"] == 1
+                and erd["mla_ext"]["rotary_interleaved"] is False
+                and erd["latent_moe_ext"]["router_weight_promotion"] == "BF16_to_FP32_RAW_lossless_upcast"
+                and eka1_ldr.tensors["model.decoder.layers.1.mlp.router.weight"][2] == CODEC_FP32_RAW
+                and eka1_ldr.tensors["model.decoder.layers.1.mlp.experts.0.linear_fc2.weight"][2] == CODEC_D4_SHIFT256_H64
+                and eka1_ldr.tensors["model.embedding.word_embeddings.weight"][2] == CODEC_MXFP8_G32
+                and eka1_ldr.tensors["output_layer.weight"][2] == CODEC_E8_H64,
+                "CHK_EKA1_LOADER",
+                str(erd),
+            )
 
         # Real HF Hub cache layout (`blobs/<sha>` + relative `snapshots/<rev>/... -> ../../blobs/<sha>`)
         # MUST pass through `run_live_pack(..., model_dir=None, hf_download_fn=...)` AND evict downloaded shard + blob!
@@ -3252,7 +3359,7 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
         "e8_pack_roundtrip_err": round(err_e8p, 9),
         "mock_live_pack_ok": True,
         "core8f_cost_usd_exact": c_core["total_usd_exact"],
-        "full10_cost_usd_exact": c_full["total_usd_exact"],
+        "full11_cost_usd_exact": c_full["total_usd_exact"],
         "v5_neg_controls_count": len(v5_neg),
         "v5_neg_controls": v5_neg,
     }

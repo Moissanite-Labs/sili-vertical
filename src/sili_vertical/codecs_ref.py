@@ -48,13 +48,15 @@ FAMILY_IDS: dict[str, int] = {
     "nemotron_h_moe": 7,
     "inkling2_loop_moe": 8,
     "goedel_gdn_dense": 9,
+    "eka1_mla_latent_moe": 10,
 }
 ATTN_MASK_GLOBAL = 1 << 0
 ATTN_MASK_SWA = 1 << 1
 ATTN_MASK_K_EQ_V = 1 << 2
 ATTN_MASK_KBIAS_SINK = 1 << 3
 ATTN_MASK_NOPE = 1 << 4
-ATTN_MASK_VALID = 0x1F
+ATTN_MASK_MLA = 1 << 5
+ATTN_MASK_VALID = 0x3F
 
 SSM_KIND_IDS: dict[str, int] = {"none": 0, "gdn": 1, "mamba2": 2}
 FFN_ACT_IDS: dict[str, int] = {"silu": 1, "gelu_pytorch_tanh": 2, "relu2": 3, "clamped_swiglu": 4}
@@ -126,6 +128,11 @@ def require(cond: bool, code: str, message: str) -> None:
 
 def require_exact_int(val: Any, code: str, name: str) -> int:
     require(type(val) is int, code, f"{name} must be exact int, got {type(val).__name__}")
+    return val
+
+
+def require_exact_bool(val: Any, code: str, name: str) -> bool:
+    require(type(val) is bool, code, f"{name} must be exact bool, got {type(val).__name__}")
     return val
 
 
@@ -368,7 +375,9 @@ def _nearest_lut_idx(lut: Sequence[float], target: float) -> int:
 
 def pack_d4_shift256_h64_py(vals64: Sequence[float]) -> bytes:
     require(len(vals64) == 64, "D4_LEN", f"expected 64 values, got {len(vals64)}")
-    rot = fwht_orth_py(vals64)
+    require(len(D4_SHIFT256_LUT) == 256, "D4_LUT_LEN", f"expected 256 LUT entries, got {len(D4_SHIFT256_LUT)}")
+    v_chk = [require_finite_float(v, "D4_NAN_INPUT", "vals64") for v in vals64]
+    rot = fwht_orth_py(v_chk)
     rms = max(math.sqrt(sum(v * v for v in rot) / 64.0), 1e-8)
     best_mse = float("inf")
     best_sb = 1
@@ -832,6 +841,10 @@ def parse_slqw_header_py(hdr_bytes: bytes) -> dict[str, Any]:
     require((attn_mask & ~ATTN_MASK_VALID) == 0, "SLQW5_BAD_ATTN_MASK", f"bad attn_mask 0x{attn_mask:x}")
     require(0 <= ssm_kind <= 2, "SLQW5_BAD_SSM", f"bad ssm_kind {ssm_kind}")
     require(1 <= ffn_act <= 4, "SLQW5_BAD_ACT", f"bad ffn_act {ffn_act}")
+    if family_id == FAMILY_IDS["eka1_mla_latent_moe"] or (attn_mask & ATTN_MASK_MLA) != 0:
+        req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
+        require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
+        require(g_hd > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {g_hd}")
     require(vals[38] == b"\x00" * 60, "SLQW5_NONZERO_RESERVED", "v5 trailing 60 bytes must be zero")
     return {
         "magic": int(vals[0]), "version": int(vals[1]), "header_bytes": int(vals[2]),
@@ -879,6 +892,10 @@ def write_slqw5_archive_py(
     require((attn_mask & ~ATTN_MASK_VALID) == 0, "SLQW5_BAD_ATTN_MASK", f"invalid attn_mask={attn_mask}")
     require(0 <= ssm_kind <= 2, "SLQW5_BAD_SSM", f"invalid ssm_kind={ssm_kind}")
     require(1 <= ffn_act <= 4, "SLQW5_BAD_ACT", f"invalid ffn_act={ffn_act}")
+    if family_id == FAMILY_IDS["eka1_mla_latent_moe"] or (attn_mask & ATTN_MASK_MLA) != 0:
+        req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
+        require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
+        require(global_head_dim > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {global_head_dim}")
     a = dict(QWEN4_ARCH if arch is None else arch)
     sku_name = {SKU_ID_B1: "B1", SKU_ID_B2: "B2", SKU_ID_B2_MAX: "B2-Max"}.get(sku_id)
     require(sku_name is not None, "SLQW_BAD_SKU", f"invalid sku_id={sku_id}")
@@ -984,6 +1001,10 @@ def write_slqw5_from_payload_file_py(
     require((attn_mask & ~ATTN_MASK_VALID) == 0, "SLQW5_BAD_ATTN_MASK", f"invalid attn_mask={attn_mask}")
     require(0 <= ssm_kind <= 2, "SLQW5_BAD_SSM", f"invalid ssm_kind={ssm_kind}")
     require(1 <= ffn_act <= 4, "SLQW5_BAD_ACT", f"invalid ffn_act={ffn_act}")
+    if family_id == FAMILY_IDS["eka1_mla_latent_moe"] or (attn_mask & ATTN_MASK_MLA) != 0:
+        req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
+        require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
+        require(global_head_dim > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {global_head_dim}")
     require(len(payload_sha256_bytes) == 32, "SLQW5_BAD_SHA", "payload_sha256_bytes must be 32 bytes")
     require(payload_bytes >= 0 and payload_bytes <= 32 * GIB, "SLQW5_BAD_LEN", f"invalid payload_bytes={payload_bytes}")
     a = dict(QWEN4_ARCH if arch is None else arch)

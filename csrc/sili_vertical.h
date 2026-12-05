@@ -37,16 +37,18 @@ extern "C" {
 #define SV_FAMILY_MUSE_GLIMMER_DENSE 5U
 #define SV_FAMILY_MISTRAL_DENSE      6U
 #define SV_FAMILY_NEMOTRON_H_MOE     7U
-#define SV_FAMILY_INKLING2_LOOP_MOE  8U
-#define SV_FAMILY_GOEDEL_GDN_DENSE   9U
-#define SV_FAMILY_MAX                9U
+#define SV_FAMILY_INKLING2_LOOP_MOE   8U
+#define SV_FAMILY_GOEDEL_GDN_DENSE    9U
+#define SV_FAMILY_EKA1_MLA_LATENT_MOE 10U
+#define SV_FAMILY_MAX                 10U
 
 #define SV_ATTN_MASK_GLOBAL     (1U << 0)
 #define SV_ATTN_MASK_SWA        (1U << 1)
 #define SV_ATTN_MASK_K_EQ_V     (1U << 2)
 #define SV_ATTN_MASK_KBIAS_SINK (1U << 3)
 #define SV_ATTN_MASK_NOPE       (1U << 4)
-#define SV_ATTN_MASK_VALID      0x1FU
+#define SV_ATTN_MASK_MLA        (1U << 5)
+#define SV_ATTN_MASK_VALID      0x3FU
 
 #define SV_SSM_NONE   0U
 #define SV_SSM_GDN    1U

@@ -939,7 +939,7 @@ int sv_packed_q5_sparse_attn_cpu(
     return SV_OK;
 }
 
-/* --- Branchless Lean-Extracted Center-2 CausalEndocrineGate (17/17 [] axioms, Q=1024) --- */
+/* --- Branchless Lean-Extracted Center-2 CausalEndocrineGate (18/18 [] axioms, Q=1024) --- */
 void sv_causal_endocrine_step_c11(
     const sv_endocrine_params_t *p,
     const sv_endocrine_state_t *st,

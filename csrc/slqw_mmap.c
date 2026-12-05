@@ -224,6 +224,14 @@ static int parse_slqw4_header(const uint8_t *raw, uint64_t file_size, sv_slqw_he
         if (hdr->ffn_act < SV_ACT_SILU || hdr->ffn_act > SV_ACT_CLAMPED_SWIGLU) {
             return SV_ERR_BAD_HEADER;
         }
+        /* Fail-closed MLA compressed-KV contract: GLOBAL | K_EQ_V | MLA (0x25) and positive global_head_dim. */
+        if (hdr->family_id == SV_FAMILY_EKA1_MLA_LATENT_MOE ||
+            (hdr->attn_mask & SV_ATTN_MASK_MLA) != 0U) {
+            const uint32_t req_mla = SV_ATTN_MASK_GLOBAL | SV_ATTN_MASK_K_EQ_V | SV_ATTN_MASK_MLA;
+            if ((hdr->attn_mask & req_mla) != req_mla || hdr->global_head_dim == 0U) {
+                return SV_ERR_BAD_HEADER;
+            }
+        }
         reserved_start = 196U;
     }
     for (size_t i = reserved_start; i < SV_SLQW_HEADER_SIZE; ++i) {
