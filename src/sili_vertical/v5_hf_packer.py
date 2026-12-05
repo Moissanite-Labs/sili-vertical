@@ -126,6 +126,7 @@ except ImportError:
     _SLQW5_HDR_STRUCT = struct.Struct("<21I4Q4I32s8I60s")
 
     CODEC_D4_4D4STAR_H64 = 1
+    CODEC_D4_4D4_H64 = 2
     CODEC_E8_H64 = 3
     CODEC_MXFP8_G32 = 4
     CODEC_FP32_RAW = 5
@@ -133,6 +134,44 @@ except ImportError:
     CODEC_E8_PLE_OFFLINE = 7
     CODEC_D4_SHIFT256_H64 = 8
     CODEC_D4_SHIFT256_H128 = 9
+
+    CODEC_ID_TO_NAME: dict[int, str] = {
+        CODEC_D4_4D4STAR_H64: "D4_4D4STAR_H64",
+        CODEC_D4_4D4_H64: "D4_4D4_H64",
+        CODEC_E8_H64: "E8_H64",
+        CODEC_MXFP8_G32: "MXFP8_G32",
+        CODEC_FP32_RAW: "FP32_RAW",
+        CODEC_INT64_RAW: "INT64_RAW",
+        CODEC_E8_PLE_OFFLINE: "E8_PLE_OFFLINE",
+        CODEC_D4_SHIFT256_H64: "D4_SHIFT256_H64",
+        CODEC_D4_SHIFT256_H128: "D4_SHIFT256_H128",
+    }
+    CODEC_NAME_TO_ID: dict[str, int] = {v: k for k, v in CODEC_ID_TO_NAME.items()}
+    _V5_PROTECTED_MANIFEST_KEYS: frozenset[str] = frozenset({
+        "schema", "sku", "sku_id", "family_id", "architecture", "v5_ext", "tensors", "codec_histogram",
+    })
+    QWEN4_ARCH: dict[str, int] = {
+        "num_layers": 40,
+        "qsa_layers": 10,
+        "gdn_layers": 30,
+        "hidden_size": 2048,
+        "vocab_size": 248320,
+        "num_experts": 256,
+        "top_k": 8,
+        "moe_intermediate_size": 512,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "ple_layer_idx": 1,
+        "ple_num_heads": 16,
+        "ple_head_dim": 128,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "indexer_head_dim": 128,
+        "bos_token_id": 248044,
+        "eos_token_id": 248044,
+        "lm_head_tile_rows": 8192,
+    }
 
     FAMILY_IDS: dict[str, int] = {
         "qwen4_moe": 1, "gemma4_dense": 2, "gemma4_moe": 3, "gpt_oss_moe": 4,
@@ -586,6 +625,25 @@ except ImportError:
             "payload_sha256": vals[29].hex(), "v5_ext": v5_ext,
         }
 
+    def _derive_codec_histogram_sa(tensors_meta: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+        hist: dict[str, int] = {}
+        for idx, t in enumerate(tensors_meta):
+            require(isinstance(t, Mapping), "SLQW5_BAD_TENSOR", f"tensors_meta[{idx}] must be mapping")
+            cname = t.get("codec")
+            cid = t.get("codec_id")
+            if cname is not None:
+                require(type(cname) is str and cname in CODEC_NAME_TO_ID, "SLQW5_BAD_TENSOR", f"tensors_meta[{idx}] unknown codec {cname!r}")
+                if cid is not None:
+                    require(type(cid) is int and cid == CODEC_NAME_TO_ID[cname], "SLQW5_BAD_TENSOR", f"tensors_meta[{idx}] codec {cname!r} mismatches codec_id {cid!r}")
+                resolved = cname
+            elif cid is not None:
+                require(type(cid) is int and cid in CODEC_ID_TO_NAME, "SLQW5_BAD_TENSOR", f"tensors_meta[{idx}] unknown codec_id {cid!r}")
+                resolved = CODEC_ID_TO_NAME[cid]
+            else:
+                raise SiliVerticalError("SLQW5_BAD_TENSOR", f"tensors_meta[{idx}] missing both codec and codec_id")
+            hist[resolved] = hist.get(resolved, 0) + 1
+        return dict(sorted(hist.items()))
+
     def write_slqw5_from_payload_file_py(
         path: Path, payload_path: Path, payload_bytes: int, payload_crc32: int,
         payload_sha256_bytes: bytes, tensors_meta: Sequence[Mapping[str, Any]], *,
@@ -603,14 +661,20 @@ except ImportError:
             require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
             require(global_head_dim > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {global_head_dim}")
             require(n_global_attn_layers > 0, "SLQW5_BAD_HEADER", f"MLA archive n_global_attn_layers must be > 0, got {n_global_attn_layers}")
-        a = dict(arch or {})
-        num_layers_a = require_exact_int(a.get("num_layers", 0), "SLQW5_BAD_HEADER", "arch.num_layers")
+        require(len(payload_sha256_bytes) == 32, "SLQW5_BAD_SHA", "payload_sha256_bytes must be 32 bytes")
+        require(payload_bytes >= 0 and payload_bytes <= 32 * GIB, "SLQW5_BAD_LEN", f"invalid payload_bytes={payload_bytes}")
+        a = dict(QWEN4_ARCH if arch is None else arch)
+        require("num_layers" in a and "hidden_size" in a and "vocab_size" in a, "SLQW5_BAD_HEADER", "arch missing required dims")
+        num_layers_a = require_exact_int(a["num_layers"], "SLQW5_BAD_HEADER", "arch.num_layers")
         require(
             n_global_attn_layers >= 0 and n_ssm_layers >= 0 and n_global_attn_layers + n_ssm_layers <= num_layers_a,
             "SLQW5_BAD_HEADER",
             f"n_global ({n_global_attn_layers}) + n_ssm ({n_ssm_layers}) exceeds num_layers ({num_layers_a})",
         )
-        sku_name = {1: "B1", 2: "B2", 3: "B2-Max"}.get(sku_id, "B2")
+        require(type(sku_id) is int, "SLQW_BAD_SKU", f"sku_id must be exact int, got {type(sku_id).__name__}")
+        sku_name = {1: "B1", 2: "B2", 3: "B2-Max"}.get(sku_id)
+        require(sku_name is not None, "SLQW_BAD_SKU", f"invalid sku_id={sku_id}")
+        derived_hist = _derive_codec_histogram_sa(tensors_meta)
         manifest_obj: dict[str, Any] = {
             "schema": "sili_vertical_universal.v5", "sku": sku_name, "sku_id": sku_id,
             "family_id": family_id, "architecture": a,
@@ -619,11 +683,28 @@ except ImportError:
                 "n_global_attn_layers": n_global_attn_layers, "n_ssm_layers": n_ssm_layers,
                 "swa_window": swa_window, "global_head_dim": global_head_dim,
             },
+            "codec_histogram": derived_hist,
             "tensors": list(tensors_meta),
         }
         if extra_manifest is not None:
             for k, v in extra_manifest.items():
-                manifest_obj[str(k)] = v
+                ks = str(k)
+                if ks == "codec_histogram":
+                    require(
+                        isinstance(v, dict)
+                        and all(type(ck) is str and type(cv) is int and cv > 0 for ck, cv in v.items())
+                        and v == derived_hist,
+                        "SLQW5_BAD_MANIFEST",
+                        f"extra_manifest codec_histogram {v!r} != derived {derived_hist!r}",
+                    )
+                elif ks in _V5_PROTECTED_MANIFEST_KEYS:
+                    require(
+                        v == manifest_obj[ks],
+                        "SLQW5_BAD_MANIFEST",
+                        f"extra_manifest cannot alter header-bound key {ks!r}",
+                    )
+                else:
+                    manifest_obj[ks] = v
         manifest_raw = canonical_json_bytes(manifest_obj)
         m_off, m_len = SLQW_HEADER_BYTES, len(manifest_raw)
         p_off = ((m_off + m_len + 63) // 64) * 64
@@ -1554,7 +1635,91 @@ def _safe_atomic_write_bytes(path: Path, data: bytes) -> None:
     os.replace(str(tmp_path), str(path))
 
 
-# --- Config Normalization (`text_config` + `list[int]` `eos_token_id`) ---
+# --- Config Normalization (`text_config` + `list[int]` `eos_token_id` + `rope_scaling`) ---
+
+_ALLOWED_ROPE_SCALING_TYPES: frozenset[str] = frozenset({
+    "yarn", "linear", "dynamic", "llama3", "longrope", "su", "default",
+})
+_ALLOWED_ROPE_SCALING_KEYS: frozenset[str] = frozenset({
+    "type", "rope_type", "factor", "original_max_position_embeddings",
+    "beta_fast", "beta_slow", "mscale", "mscale_all_dim",
+    "attention_factor", "extrapolation_factor", "attn_factor",
+    "truncate", "low_freq_factor", "high_freq_factor",
+})
+
+
+def _validate_rope_scaling_cfg(raw_rs: Any) -> dict[str, Any]:
+    """Fail-closed validation for HF `rope_scaling` config objects."""
+    if raw_rs is None:
+        return {}
+    require(isinstance(raw_rs, dict), "BAD_CONFIG", "rope_scaling must be object or null")
+    for k in raw_rs.keys():
+        require(type(k) is str and k in _ALLOWED_ROPE_SCALING_KEYS, "BAD_CONFIG", f"unsupported rope_scaling key {k!r}")
+    has_type = "type" in raw_rs
+    has_rtype = "rope_type" in raw_rs
+    require(has_type or has_rtype, "BAD_CONFIG", "rope_scaling missing 'type'/'rope_type'")
+    if has_type and has_rtype:
+        require(raw_rs["type"] == raw_rs["rope_type"], "BAD_CONFIG", "rope_scaling 'type' != 'rope_type'")
+    rs_type = raw_rs["type"] if has_type else raw_rs["rope_type"]
+    require(
+        type(rs_type) is str and rs_type in _ALLOWED_ROPE_SCALING_TYPES,
+        "BAD_CONFIG",
+        f"unsupported rope_scaling type {rs_type!r}",
+    )
+
+    def _req_num(val: Any, name: str, *, min_val: float = 0.0, strict_gt: bool = True) -> int | float:
+        fv = require_finite_float(val, "BAD_CONFIG", name)
+        require(
+            (fv > min_val) if strict_gt else (fv >= min_val),
+            "BAD_CONFIG",
+            f"{name} out of range: {val!r}",
+        )
+        return val if type(val) is int else fv
+
+    out: dict[str, Any] = {}
+    if has_type:
+        out["type"] = rs_type
+    if has_rtype:
+        out["rope_type"] = rs_type
+    if "factor" in raw_rs or rs_type == "yarn":
+        require("factor" in raw_rs, "BAD_CONFIG", "yarn rope_scaling requires 'factor'")
+        out["factor"] = _req_num(raw_rs["factor"], "rope_scaling.factor", min_val=1.0, strict_gt=False)
+    if "original_max_position_embeddings" in raw_rs:
+        ompe = require_exact_int(
+            raw_rs["original_max_position_embeddings"],
+            "BAD_CONFIG",
+            "rope_scaling.original_max_position_embeddings",
+        )
+        require(
+            1 <= ompe <= 0xFFFFFFFF,
+            "BAD_CONFIG",
+            f"rope_scaling.original_max_position_embeddings out of u32 range: {ompe}",
+        )
+        out["original_max_position_embeddings"] = ompe
+    if "beta_fast" in raw_rs:
+        out["beta_fast"] = _req_num(raw_rs["beta_fast"], "rope_scaling.beta_fast", min_val=0.0, strict_gt=True)
+    if "beta_slow" in raw_rs:
+        out["beta_slow"] = _req_num(raw_rs["beta_slow"], "rope_scaling.beta_slow", min_val=0.0, strict_gt=True)
+    if "beta_fast" in out and "beta_slow" in out:
+        require(
+            float(out["beta_fast"]) > float(out["beta_slow"]),
+            "BAD_CONFIG",
+            f"rope_scaling.beta_fast ({out['beta_fast']}) must be > beta_slow ({out['beta_slow']})",
+        )
+    for nk in ("mscale", "mscale_all_dim", "attention_factor", "attn_factor", "low_freq_factor", "high_freq_factor"):
+        if nk in raw_rs:
+            out[nk] = _req_num(raw_rs[nk], f"rope_scaling.{nk}", min_val=0.0, strict_gt=True)
+    if "extrapolation_factor" in raw_rs:
+        out["extrapolation_factor"] = _req_num(
+            raw_rs["extrapolation_factor"],
+            "rope_scaling.extrapolation_factor",
+            min_val=0.0,
+            strict_gt=False,
+        )
+    if "truncate" in raw_rs:
+        out["truncate"] = require_exact_bool(raw_rs["truncate"], "BAD_CONFIG", "rope_scaling.truncate")
+    return out
+
 
 def _normalize_token_id(val: Any, default: int, field_name: str) -> int:
     if val is None:
@@ -3262,6 +3427,12 @@ _pack_mxfp8_g32_py = pack_mxfp8_g32_py
 
 def _quantize_tensor_bytes(vals: Sequence[float], codec_name: str) -> tuple[int, bytes]:
     if codec_name == "FP32_RAW":
+        for v in vals:
+            require(
+                isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v),
+                "WEIGHT_NONFINITE",
+                f"FP32_RAW non-finite value {v!r}",
+            )
         return CODEC_FP32_RAW, struct.pack(f"<{len(vals)}f", *vals)
     if codec_name == "MXFP8_G32":
         return CODEC_MXFP8_G32, pack_mxfp8_g32_py(vals)
@@ -4389,7 +4560,10 @@ def run_live_pack(
                             _append_payload(b"\x00" * pad_len)
                         raw_dt = observed_dtypes.get(t_name)
                         if raw_dt is None and ".expert_" in t_name:
-                            raw_dt = observed_dtypes.get(t_name.rsplit(".expert_", 1)[0])
+                            base_t_name = t_name.rsplit(".expert_", 1)[0]
+                            raw_dt = observed_dtypes.get(base_t_name)
+                            if raw_dt is None:
+                                raw_dt = observed_dtypes.get(f"{base_t_name}_blocks")
                         if raw_dt is None:
                             raw_dt = observed_dtypes.get(f"{t_name}_blocks")
                         t_entry: dict[str, Any] = {
@@ -4459,9 +4633,7 @@ def run_live_pack(
             )
             rope_theta = require_finite_float(cfg_obj.get("rope_theta", 10000.0), "BAD_CONFIG", "rope_theta")
             require(rope_theta > 0.0, "BAD_CONFIG", f"rope_theta must be > 0, got {rope_theta}")
-            raw_rs = cfg_obj.get("rope_scaling")
-            require(raw_rs is None or isinstance(raw_rs, dict), "BAD_CONFIG", "rope_scaling must be object or null")
-            rope_scaling_obj = dict(raw_rs) if isinstance(raw_rs, dict) else {}
+            rope_scaling_obj = _validate_rope_scaling_cfg(cfg_obj.get("rope_scaling"))
 
             raw_pat = cfg_obj.get("hybrid_override_pattern")
             if raw_pat is None:

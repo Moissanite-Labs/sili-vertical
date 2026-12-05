@@ -43,6 +43,7 @@ from .codecs_ref import (
     FP8_E4M3FN_LUT,
     GIB,
     MIB,
+    SSM_KIND_IDS,
     SiliVerticalError,
     load_json_strict_bytes,
     nvfp4_pack_py,
@@ -2824,18 +2825,62 @@ class Slqw5ArchiveLoader:
             require(isinstance(self.manifest["architecture"], dict), "MANIFEST_SCHEMA", "architecture must be object")
             require(isinstance(self.manifest["tensors"], list), "MANIFEST_SCHEMA", "tensors must be list")
             if self.v5_ext is not None:
+                num_layers_hdr = int(self.mm.header.num_layers)
+                m_v5 = self.manifest.get("v5_ext")
                 require(
-                    self.v5_ext["n_global_attn_layers"] + self.v5_ext["n_ssm_layers"] <= int(self.mm.header.num_layers),
+                    isinstance(m_v5, dict) and set(m_v5.keys()) == set(self.v5_ext.keys()),
+                    "SLQW_V5_EXT_MISMATCH",
+                    "manifest v5_ext missing, non-object, or key mismatch vs header",
+                )
+                for k, h_val in self.v5_ext.items():
+                    mv = require_exact_int(m_v5[k], "SLQW_V5_EXT_MISMATCH", f"manifest.v5_ext.{k}")
+                    require(
+                        mv == h_val,
+                        "SLQW_V5_EXT_MISMATCH",
+                        f"manifest v5_ext.{k}={mv} != header {h_val}",
+                    )
+                m_arch = self.manifest["architecture"]
+                if "num_layers" in m_arch:
+                    m_nl = require_exact_int(m_arch["num_layers"], "MANIFEST_SCHEMA", "architecture.num_layers")
+                    require(
+                        m_nl == num_layers_hdr,
+                        "MANIFEST_SCHEMA",
+                        f"manifest architecture.num_layers={m_nl} != header {num_layers_hdr}",
+                    )
+                require(
+                    self.v5_ext["n_global_attn_layers"] + self.v5_ext["n_ssm_layers"] <= num_layers_hdr,
                     "SLQW5_BAD_HEADER",
                     (
                         f"n_global ({self.v5_ext['n_global_attn_layers']}) + n_ssm ({self.v5_ext['n_ssm_layers']}) "
-                        f"exceeds num_layers ({int(self.mm.header.num_layers)})"
+                        f"exceeds num_layers ({num_layers_hdr})"
                     ),
                 )
-                is_mla = (
-                    self.v5_ext["family_id"] == FAMILY_IDS["eka1_mla_latent_moe"]
-                    or (self.v5_ext["attn_mask"] & ATTN_MASK_MLA) != 0
-                )
+
+                def _check_layer_indices(raw_idx: Any, label: str) -> list[int]:
+                    require(isinstance(raw_idx, list), "SLQW_BAD_MLA_CONTRACT", f"{label} must be a list")
+                    out_idx: list[int] = []
+                    prev_i = -1
+                    for item in raw_idx:
+                        iv = require_exact_int(item, "SLQW_BAD_MLA_CONTRACT", f"{label}[]")
+                        require(
+                            0 <= iv < num_layers_hdr,
+                            "SLQW_BAD_MLA_CONTRACT",
+                            f"{label} index {iv} out of range [0, {num_layers_hdr})",
+                        )
+                        require(
+                            iv > prev_i,
+                            "SLQW_BAD_MLA_CONTRACT",
+                            f"{label} must be strictly increasing unique ints",
+                        )
+                        prev_i = iv
+                        out_idx.append(iv)
+                    return out_idx
+
+                is_eka1 = self.v5_ext["family_id"] == FAMILY_IDS["eka1_mla_latent_moe"]
+                is_mla = is_eka1 or (self.v5_ext["attn_mask"] & ATTN_MASK_MLA) != 0
+                mla_idx: list[int] | None = None
+                moe_idx: list[int] | None = None
+                m2_idx: list[int] | None = None
                 if is_mla:
                     require(
                         "mla_ext" in self.manifest,
@@ -2871,6 +2916,101 @@ class Slqw5ArchiveLoader:
                             f"MLA header/manifest stride mismatch (header={self.v5_ext['global_head_dim']}, "
                             f"mla_ext={g_hd}, compressed={comp_elems}, n_global={self.v5_ext['n_global_attn_layers']})"
                         ),
+                    )
+                    if is_eka1 or "layer_indices" in mla_ext:
+                        require(
+                            "layer_indices" in mla_ext,
+                            "SLQW_BAD_MLA_CONTRACT",
+                            "mla_ext missing required layer_indices",
+                        )
+                        mla_idx = _check_layer_indices(mla_ext["layer_indices"], "mla_ext.layer_indices")
+                        require(
+                            len(mla_idx) == self.v5_ext["n_global_attn_layers"],
+                            "SLQW_BAD_MLA_CONTRACT",
+                            f"len(mla_ext.layer_indices)={len(mla_idx)} != header n_global_attn_layers={self.v5_ext['n_global_attn_layers']}",
+                        )
+                if is_eka1 or "latent_moe_ext" in self.manifest:
+                    require(
+                        "latent_moe_ext" in self.manifest,
+                        "SLQW_BAD_MLA_CONTRACT",
+                        "EKA-1 archive manifest missing required latent_moe_ext object",
+                    )
+                    lme = self.manifest["latent_moe_ext"]
+                    require(isinstance(lme, dict), "SLQW_BAD_MLA_CONTRACT", "latent_moe_ext must be an object")
+                    if is_eka1 or "layer_indices" in lme:
+                        require(
+                            "layer_indices" in lme,
+                            "SLQW_BAD_MLA_CONTRACT",
+                            "latent_moe_ext missing required layer_indices",
+                        )
+                        moe_idx = _check_layer_indices(lme["layer_indices"], "latent_moe_ext.layer_indices")
+                        require(
+                            len(moe_idx) > 0,
+                            "SLQW_BAD_MLA_CONTRACT",
+                            "latent_moe_ext.layer_indices must be non-empty",
+                        )
+                    if "n_routed_experts" in lme:
+                        n_re = require_exact_int(lme["n_routed_experts"], "SLQW_BAD_MLA_CONTRACT", "latent_moe_ext.n_routed_experts")
+                        require(
+                            n_re > 0 and n_re == int(self.mm.header.num_experts),
+                            "SLQW_BAD_MLA_CONTRACT",
+                            f"latent_moe_ext.n_routed_experts={n_re} != header {int(self.mm.header.num_experts)}",
+                        )
+                    if "num_experts_per_tok" in lme:
+                        tk = require_exact_int(lme["num_experts_per_tok"], "SLQW_BAD_MLA_CONTRACT", "latent_moe_ext.num_experts_per_tok")
+                        require(
+                            tk > 0 and tk == int(self.mm.header.top_k),
+                            "SLQW_BAD_MLA_CONTRACT",
+                            f"latent_moe_ext.num_experts_per_tok={tk} != header {int(self.mm.header.top_k)}",
+                        )
+                    if "moe_latent_size" in lme:
+                        ml = require_exact_int(lme["moe_latent_size"], "SLQW_BAD_MLA_CONTRACT", "latent_moe_ext.moe_latent_size")
+                        require(ml > 0, "SLQW_BAD_MLA_CONTRACT", "latent_moe_ext.moe_latent_size must be > 0")
+                if is_eka1 or "mamba2_ext" in self.manifest:
+                    require(
+                        "mamba2_ext" in self.manifest,
+                        "SLQW_BAD_MLA_CONTRACT",
+                        "EKA-1 archive manifest missing required mamba2_ext object",
+                    )
+                    m2e = self.manifest["mamba2_ext"]
+                    require(isinstance(m2e, dict), "SLQW_BAD_MLA_CONTRACT", "mamba2_ext must be an object")
+                    if is_eka1 or "layer_indices" in m2e:
+                        require(
+                            "layer_indices" in m2e,
+                            "SLQW_BAD_MLA_CONTRACT",
+                            "mamba2_ext missing required layer_indices",
+                        )
+                        m2_idx = _check_layer_indices(m2e["layer_indices"], "mamba2_ext.layer_indices")
+                        require(
+                            len(m2_idx) == self.v5_ext["n_ssm_layers"],
+                            "SLQW_BAD_MLA_CONTRACT",
+                            f"len(mamba2_ext.layer_indices)={len(m2_idx)} != header n_ssm_layers={self.v5_ext['n_ssm_layers']}",
+                        )
+                        if len(m2_idx) > 0:
+                            require(
+                                self.v5_ext["ssm_kind"] == SSM_KIND_IDS["mamba2"],
+                                "SLQW_BAD_MLA_CONTRACT",
+                                f"mamba2_ext present with non-mamba2 ssm_kind={self.v5_ext['ssm_kind']}",
+                            )
+                idx_sets = [
+                    (lbl, set(seq))
+                    for lbl, seq in (("mla_ext", mla_idx), ("latent_moe_ext", moe_idx), ("mamba2_ext", m2_idx))
+                    if seq is not None
+                ]
+                for i_a in range(len(idx_sets)):
+                    for i_b in range(i_a + 1, len(idx_sets)):
+                        la, sa = idx_sets[i_a]
+                        lb, sb = idx_sets[i_b]
+                        require(
+                            sa.isdisjoint(sb),
+                            "SLQW_BAD_MLA_CONTRACT",
+                            f"overlapping layer_indices between {la} and {lb}: {sorted(sa & sb)}",
+                        )
+                if is_eka1 and mla_idx is not None and moe_idx is not None and m2_idx is not None:
+                    require(
+                        len(mla_idx) + len(moe_idx) + len(m2_idx) == num_layers_hdr,
+                        "SLQW_BAD_MLA_CONTRACT",
+                        f"EKA-1 layer partition {len(mla_idx)}+{len(moe_idx)}+{len(m2_idx)} != num_layers {num_layers_hdr}",
                     )
             p_bytes = int(self.mm.payload_bytes)
             self.tensors: dict[str, tuple[int, int, int, tuple[int, ...]]] = {}

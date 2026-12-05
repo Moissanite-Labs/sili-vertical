@@ -571,6 +571,14 @@ def run_suite3_synthetic_slqw5_roundtrip(*, verify_c11: bool = False) -> dict[st
         AD.require(read_res["manifest"]["mla_ext"]["global_kv_heads"] == 1, "ERR_MLA_KVH", "expected global_kv_heads=1")
         AD.require(read_res["manifest"]["mla_ext"]["rotary_interleaved"] is False, "ERR_MLA_ROPE_EXT", "expected False")
         AD.require(read_res["v5_ext"]["ssm_kind"] == SSM_KIND_IDS["mamba2"], "ERR_V5_SSM", "bad ssm_kind")
+        synth_lme = read_res["manifest"]["latent_moe_ext"]
+        AD.require(
+            synth_lme["router_weight_upstream_dtype"] == "F32"
+            and synth_lme["router_weight_promotion"] == "F32_to_FP32_RAW_exact_copy"
+            and synth_lme["router_bias_upstream_dtype"] == "F32",
+            "ERR_ROUTER_PROVENANCE_F32",
+            f"write_slqw5_eka1 mislabeled F32 router provenance: {synth_lme}",
+        )
 
         c11_native_verified = False
         if verify_c11:
@@ -1558,46 +1566,88 @@ def run_suite5_negative_controls(
     ok23b, c23b = _expect_error(_mla_nglob0_codecs_ref, ("SLQW5_BAD_HEADER",))
     controls["nc_23_mla_n_global_zero_rejected"] = {"passed": ok23a and ok23b, "codes": [c23a, c23b]}
 
-    # 24. write_slqw5_eka1 enforces ent.dtype directly even if classify_tensor is bypassed
+    # 24. write_slqw5_eka1 enforces production router roles/dtypes directly & preserves F32/BF16/NOT_OBSERVED provenance
+    from dataclasses import replace as _dc_replace
+
     def _bad_write_dtype() -> None:
         with tempfile.TemporaryDirectory(prefix="eka1_wdt_") as td:
             p = Path(td) / "bad_wdt.slqw"
-            bad_ent = AD.TensorPlanEntry(
-                name="model.decoder.final_norm.weight",
-                role="norm",
-                category="norm_raw",
-                codec="FP32_RAW",
-                placement="GPU",
-                shape=(2688,),
-                dtype="I8",
-                num_params=2688,
-                packed_bytes=2688 * 4,
-                layer_idx=None,
-                expert_idx=None,
-            )
+            base_norm = adapter.classify_tensor("model.decoder.final_norm.weight", (2688,), "BF16")
+            bad_ent = _dc_replace(base_norm, dtype="I8")
             AD.write_slqw5_eka1(p, adapter, [(bad_ent, AD.pack_tensor_by_codec([1.0] * 2688, "FP32_RAW"))])
 
     def _bad_write_rb_dtype() -> None:
         with tempfile.TemporaryDirectory(prefix="eka1_wrb_") as td:
             p = Path(td) / "bad_wrb.slqw"
-            bad_rb = AD.TensorPlanEntry(
-                name="model.decoder.layers.1.mlp.router.e_score_correction_bias",
-                role="router_bias",
-                category="router_raw",
-                codec="FP32_RAW",
-                placement="GPU",
-                shape=(128,),
-                dtype="BF16",
-                num_params=128,
-                packed_bytes=128 * 4,
-                layer_idx=1,
-                expert_idx=None,
-            )
+            real_rb = adapter.classify_tensor("model.decoder.layers.1.mlp.router.e_score_correction_bias", (128,), "F32")
+            AD.require(real_rb.role == "LATENT_MOE_ROUTER_BIAS", "ERR_TEST_ROLE", f"unexpected role {real_rb.role!r}")
+            bad_rb = _dc_replace(real_rb, dtype="BF16")
             AD.write_slqw5_eka1(p, adapter, [(bad_rb, AD.pack_tensor_by_codec([0.0] * 128, "FP32_RAW"))])
+
+    def _bad_write_rw_dtype() -> None:
+        with tempfile.TemporaryDirectory(prefix="eka1_wrw_") as td:
+            p = Path(td) / "bad_wrw.slqw"
+            real_rw = adapter.classify_tensor("model.decoder.layers.1.mlp.router.weight", (128, 2688), "F32")
+            AD.require(real_rw.role == "LATENT_MOE_ROUTER_WEIGHT", "ERR_TEST_ROLE", f"unexpected role {real_rw.role!r}")
+            bad_rw = _dc_replace(real_rw, dtype="F16")
+            AD.write_slqw5_eka1(p, adapter, [(bad_rw, AD.pack_tensor_by_codec([0.0] * (128 * 2688), "FP32_RAW"))])
+
+    def _bad_write_rw_codec() -> None:
+        with tempfile.TemporaryDirectory(prefix="eka1_wrwc_") as td:
+            p = Path(td) / "bad_wrwc.slqw"
+            real_rw = adapter.classify_tensor("model.decoder.layers.1.mlp.router.weight", (128, 2688), "F32")
+            bad_rw = _dc_replace(
+                real_rw,
+                codec="D4_SHIFT256_H64",
+                packed_bytes=AD._ceil_mul_frac(128 * 2688, AD.CODEC_RATES["D4_SHIFT256_H64"][0]),
+            )
+            AD.write_slqw5_eka1(p, adapter, [(bad_rw, b"\x00" * bad_rw.packed_bytes)])
 
     ok24a, c24a = _expect_error(_bad_write_dtype, ("ERR_WEIGHT_DTYPE",))
     ok24b, c24b = _expect_error(_bad_write_rb_dtype, ("ERR_ROUTER_BIAS_DTYPE",))
-    controls["nc_24_write_slqw5_dtype_enforcement"] = {"passed": ok24a and ok24b, "codes": [c24a, c24b]}
+    ok24c, c24c = _expect_error(_bad_write_rw_dtype, ("ERR_ROUTER_WEIGHT_DTYPE",))
+    ok24d, c24d = _expect_error(_bad_write_rw_codec, ("ERR_ROUTER_UNDERQUANTIZED",))
+
+    # Positive F32 / BF16 / NOT_OBSERVED provenance verification through real classify_tensor -> write_slqw5_eka1
+    with tempfile.TemporaryDirectory(prefix="eka1_wprov_") as td:
+        td_p = Path(td)
+        rw_f32_ent = adapter.classify_tensor("model.decoder.layers.1.mlp.router.weight", (128, 2688), "F32")
+        rw_bf16_ent = adapter.classify_tensor("model.decoder.layers.1.mlp.router.weight", (128, 2688), "BF16")
+        rb_f32_ent = adapter.classify_tensor("model.decoder.layers.1.mlp.router.e_score_correction_bias", (128,), "F32")
+        fn_ent = adapter.classify_tensor("model.decoder.final_norm.weight", (2688,), "BF16")
+        rw_raw = AD.pack_tensor_by_codec([0.125] * (128 * 2688), "FP32_RAW")
+        rb_raw = AD.pack_tensor_by_codec([0.0] * 128, "FP32_RAW")
+        fn_raw = AD.pack_tensor_by_codec([1.0] * 2688, "FP32_RAW")
+
+        p_f32 = td_p / "rw_f32.slqw"
+        AD.write_slqw5_eka1(p_f32, adapter, [(rw_f32_ent, rw_raw)])
+        lme_f32 = AD.read_and_verify_slqw5(p_f32, return_payload=False)["manifest"]["latent_moe_ext"]
+
+        p_bf16 = td_p / "rw_bf16.slqw"
+        AD.write_slqw5_eka1(p_bf16, adapter, [(rw_bf16_ent, rw_raw), (rb_f32_ent, rb_raw)])
+        lme_bf16 = AD.read_and_verify_slqw5(p_bf16, return_payload=False)["manifest"]["latent_moe_ext"]
+
+        p_no_r = td_p / "no_router.slqw"
+        AD.write_slqw5_eka1(p_no_r, adapter, [(fn_ent, fn_raw)])
+        lme_none = AD.read_and_verify_slqw5(p_no_r, return_payload=False)["manifest"]["latent_moe_ext"]
+
+        ok24_pos = (
+            lme_f32["router_weight_upstream_dtype"] == "F32"
+            and lme_f32["router_weight_promotion"] == "F32_to_FP32_RAW_exact_copy"
+            and lme_f32["router_bias_upstream_dtype"] == "NOT_OBSERVED"
+            and lme_bf16["router_weight_upstream_dtype"] == "BF16"
+            and lme_bf16["router_weight_promotion"] == "BF16_to_FP32_RAW_lossless_upcast"
+            and lme_bf16["router_bias_upstream_dtype"] == "F32"
+            and lme_none["router_weight_upstream_dtype"] == "NOT_OBSERVED"
+            and lme_none["router_weight_promotion"] == "NOT_OBSERVED"
+            and lme_none["router_bias_upstream_dtype"] == "NOT_OBSERVED"
+        )
+
+    controls["nc_24_write_slqw5_dtype_enforcement"] = {
+        "passed": ok24a and ok24b and ok24c and ok24d and ok24_pos,
+        "codes": [c24a, c24b, c24c, c24d],
+        "f32_bf16_not_observed_verified": ok24_pos,
+    }
 
     # 25. CrossShardScaleResolver unconsumed prefetched_raw + strict JSON underflow & int-digits parity
     def _unconsumed_prefetch() -> None:

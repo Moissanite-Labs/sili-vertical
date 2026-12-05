@@ -38,6 +38,22 @@ CODEC_E8_PLE_OFFLINE = 7
 CODEC_D4_SHIFT256_H64 = 8
 CODEC_D4_SHIFT256_H128 = 9
 
+CODEC_ID_TO_NAME: dict[int, str] = {
+    CODEC_D4_4D4STAR_H64: "D4_4D4STAR_H64",
+    CODEC_D4_4D4_H64: "D4_4D4_H64",
+    CODEC_E8_H64: "E8_H64",
+    CODEC_MXFP8_G32: "MXFP8_G32",
+    CODEC_FP32_RAW: "FP32_RAW",
+    CODEC_INT64_RAW: "INT64_RAW",
+    CODEC_E8_PLE_OFFLINE: "E8_PLE_OFFLINE",
+    CODEC_D4_SHIFT256_H64: "D4_SHIFT256_H64",
+    CODEC_D4_SHIFT256_H128: "D4_SHIFT256_H128",
+}
+CODEC_NAME_TO_ID: dict[str, int] = {v: k for k, v in CODEC_ID_TO_NAME.items()}
+_V5_PROTECTED_MANIFEST_KEYS: frozenset[str] = frozenset({
+    "schema", "sku", "sku_id", "family_id", "architecture", "v5_ext", "tensors", "codec_histogram",
+})
+
 FAMILY_IDS: dict[str, int] = {
     "qwen4_moe": 1,
     "gemma4_dense": 2,
@@ -874,6 +890,67 @@ def parse_slqw_header_py(hdr_bytes: bytes) -> dict[str, Any]:
     }
 
 
+def _derive_codec_histogram(tensors_meta: Sequence[Mapping[str, Any]]) -> dict[str, int]:
+    """Derive exact sorted codec_histogram from v5 tensor metadata, failing closed on bad/mismatched codecs."""
+    hist: dict[str, int] = {}
+    for idx, t in enumerate(tensors_meta):
+        require(isinstance(t, Mapping), "SLQW5_BAD_TENSOR", f"tensors_meta[{idx}] must be mapping")
+        cname = t.get("codec")
+        cid = t.get("codec_id")
+        if cname is not None:
+            require(
+                type(cname) is str and cname in CODEC_NAME_TO_ID,
+                "SLQW5_BAD_TENSOR",
+                f"tensors_meta[{idx}] unknown codec {cname!r}",
+            )
+            if cid is not None:
+                require(
+                    type(cid) is int and cid == CODEC_NAME_TO_ID[cname],
+                    "SLQW5_BAD_TENSOR",
+                    f"tensors_meta[{idx}] codec {cname!r} mismatches codec_id {cid!r}",
+                )
+            resolved = cname
+        elif cid is not None:
+            require(
+                type(cid) is int and cid in CODEC_ID_TO_NAME,
+                "SLQW5_BAD_TENSOR",
+                f"tensors_meta[{idx}] unknown codec_id {cid!r}",
+            )
+            resolved = CODEC_ID_TO_NAME[cid]
+        else:
+            raise SiliVerticalError("SLQW5_BAD_TENSOR", f"tensors_meta[{idx}] missing both codec and codec_id")
+        hist[resolved] = hist.get(resolved, 0) + 1
+    return dict(sorted(hist.items()))
+
+
+def _merge_extra_manifest_v5(
+    manifest_obj: dict[str, Any],
+    extra_manifest: Mapping[str, Any] | None,
+    derived_hist: Mapping[str, int],
+) -> None:
+    """Merge caller extra_manifest into v5 manifest while failing closed on forged header/histogram keys."""
+    if extra_manifest is None:
+        return
+    for k, v in extra_manifest.items():
+        ks = str(k)
+        if ks == "codec_histogram":
+            require(
+                isinstance(v, dict)
+                and all(type(ck) is str and type(cv) is int and cv > 0 for ck, cv in v.items())
+                and v == derived_hist,
+                "SLQW5_BAD_MANIFEST",
+                f"extra_manifest codec_histogram {v!r} != derived {dict(derived_hist)!r}",
+            )
+        elif ks in _V5_PROTECTED_MANIFEST_KEYS:
+            require(
+                v == manifest_obj[ks],
+                "SLQW5_BAD_MANIFEST",
+                f"extra_manifest cannot alter header-bound key {ks!r}",
+            )
+        else:
+            manifest_obj[ks] = v
+
+
 def write_slqw5_archive_py(
     path: Path,
     payload: bytes,
@@ -911,8 +988,10 @@ def write_slqw5_archive_py(
         "SLQW5_BAD_HEADER",
         f"n_global ({n_global_attn_layers}) + n_ssm ({n_ssm_layers}) exceeds num_layers ({num_layers_a})",
     )
+    require(type(sku_id) is int, "SLQW_BAD_SKU", f"sku_id must be exact int, got {type(sku_id).__name__}")
     sku_name = {SKU_ID_B1: "B1", SKU_ID_B2: "B2", SKU_ID_B2_MAX: "B2-Max"}.get(sku_id)
     require(sku_name is not None, "SLQW_BAD_SKU", f"invalid sku_id={sku_id}")
+    derived_hist = _derive_codec_histogram(tensors_meta)
 
     manifest_obj: dict[str, Any] = {
         "schema": "sili_vertical_universal.v5",
@@ -930,11 +1009,10 @@ def write_slqw5_archive_py(
             "swa_window": swa_window,
             "global_head_dim": global_head_dim,
         },
+        "codec_histogram": derived_hist,
         "tensors": list(tensors_meta),
     }
-    if extra_manifest is not None:
-        for k, v in extra_manifest.items():
-            manifest_obj[str(k)] = v
+    _merge_extra_manifest_v5(manifest_obj, extra_manifest, derived_hist)
     manifest_raw = canonical_json_bytes(manifest_obj)
     m_off = SLQW_HEADER_BYTES
     m_len = len(manifest_raw)
@@ -1029,8 +1107,10 @@ def write_slqw5_from_payload_file_py(
         "SLQW5_BAD_HEADER",
         f"n_global ({n_global_attn_layers}) + n_ssm ({n_ssm_layers}) exceeds num_layers ({num_layers_a})",
     )
+    require(type(sku_id) is int, "SLQW_BAD_SKU", f"sku_id must be exact int, got {type(sku_id).__name__}")
     sku_name = {SKU_ID_B1: "B1", SKU_ID_B2: "B2", SKU_ID_B2_MAX: "B2-Max"}.get(sku_id)
     require(sku_name is not None, "SLQW_BAD_SKU", f"invalid sku_id={sku_id}")
+    derived_hist = _derive_codec_histogram(tensors_meta)
 
     manifest_obj: dict[str, Any] = {
         "schema": "sili_vertical_universal.v5",
@@ -1048,11 +1128,10 @@ def write_slqw5_from_payload_file_py(
             "swa_window": swa_window,
             "global_head_dim": global_head_dim,
         },
+        "codec_histogram": derived_hist,
         "tensors": list(tensors_meta),
     }
-    if extra_manifest is not None:
-        for k, v in extra_manifest.items():
-            manifest_obj[str(k)] = v
+    _merge_extra_manifest_v5(manifest_obj, extra_manifest, derived_hist)
     manifest_raw = canonical_json_bytes(manifest_obj)
     m_off = SLQW_HEADER_BYTES
     m_len = len(manifest_raw)

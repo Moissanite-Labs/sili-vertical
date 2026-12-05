@@ -1007,8 +1007,8 @@ class Eka1MLALatentMoEAdapter:
         """Structured MLA + LatentMoE + Mamba-2 manifest metadata for runtime & verifier."""
         rms_eps_frac = Fraction(self.cfg.rms_norm_eps_num, self.cfg.rms_norm_eps_den)
         mamba_eps_frac = Fraction(self.cfg.mamba_norm_eps_num, self.cfg.mamba_norm_eps_den)
-        rw_dt = "BF16" if observed_router_weight_dtype is None else observed_router_weight_dtype
-        rb_dt = "F32" if observed_router_bias_dtype is None else observed_router_bias_dtype
+        rw_dt = "NOT_OBSERVED" if observed_router_weight_dtype is None else observed_router_weight_dtype
+        rb_dt = "NOT_OBSERVED" if observed_router_bias_dtype is None else observed_router_bias_dtype
         if rw_dt == "BF16" and self.router_codec == "FP32_RAW":
             router_promotion = "BF16_to_FP32_RAW_lossless_upcast"
         elif rw_dt in ("F32", "FP32") and self.router_codec == "FP32_RAW":
@@ -2383,20 +2383,44 @@ def write_slqw5_eka1(
         require(type(ent.name) is str and len(ent.name) > 0, "SLQW_BAD_TENSOR_TABLE", "empty tensor name")
         require(ent.name not in seen_names, "SLQW_DUP_TENSOR", f"duplicate tensor name {ent.name!r}")
         seen_names.add(ent.name)
-        require(
-            type(ent.dtype) is str and ent.dtype in ALLOWED_WEIGHT_DTYPES,
-            "ERR_WEIGHT_DTYPE",
-            f"{ent.name}: disallowed upstream weight dtype {ent.dtype!r}",
+        is_router_bias = (
+            ent.role in ("LATENT_MOE_ROUTER_BIAS", "router_bias")
+            or ent.name.endswith(".mlp.router.e_score_correction_bias")
         )
-        if ent.role == "router_bias":
+        is_router_weight = (
+            ent.role in ("LATENT_MOE_ROUTER_WEIGHT", "router_weight")
+            or ent.name.endswith(".mlp.router.weight")
+        )
+        if is_router_bias:
             require(
-                ent.dtype in ("F32", "FP32"),
+                ent.codec == "FP32_RAW",
+                "ERR_ROUTER_UNDERQUANTIZED",
+                f"{ent.name}: router bias must stay FP32_RAW, got {ent.codec!r}",
+            )
+            require(
+                type(ent.dtype) is str and ent.dtype in ("F32", "FP32"),
                 "ERR_ROUTER_BIAS_DTYPE",
                 f"{ent.name}: router bias must be F32/FP32, got {ent.dtype!r}",
             )
             obs_router_b_dtypes.add(ent.dtype)
-        elif ent.role == "router_weight":
+        elif is_router_weight:
+            require(
+                ent.codec in ROUTER_PROTECTED_CODECS,
+                "ERR_ROUTER_UNDERQUANTIZED",
+                f"{ent.name}: router codec {ent.codec!r} below FP32/MXFP8 floor",
+            )
+            require(
+                type(ent.dtype) is str and ent.dtype in ("BF16", "F32", "FP32"),
+                "ERR_ROUTER_WEIGHT_DTYPE",
+                f"{ent.name}: unexpected upstream router.weight dtype {ent.dtype!r} (expected BF16/F32)",
+            )
             obs_router_w_dtypes.add(ent.dtype)
+        else:
+            require(
+                type(ent.dtype) is str and ent.dtype in ALLOWED_WEIGHT_DTYPES,
+                "ERR_WEIGHT_DTYPE",
+                f"{ent.name}: disallowed upstream weight dtype {ent.dtype!r}",
+            )
         require(isinstance(raw, (bytes, bytearray, memoryview)), "SLQW_BAD_TENSOR_SIZE", f"{ent.name}: raw not bytes")
         exp_packed = _ceil_mul_frac(ent.num_params, CODEC_RATES[ent.codec][0])
         require(
@@ -2464,8 +2488,8 @@ def write_slqw5_eka1(
         "codec_histogram": dict(sorted(codec_hist.items())),
         "tensors": tensors_meta,
     }
-    obs_rw = "|".join(sorted(obs_router_w_dtypes)) if obs_router_w_dtypes else None
-    obs_rb = "|".join(sorted(obs_router_b_dtypes)) if obs_router_b_dtypes else None
+    obs_rw = "|".join(sorted(obs_router_w_dtypes)) if obs_router_w_dtypes else "NOT_OBSERVED"
+    obs_rb = "|".join(sorted(obs_router_b_dtypes)) if obs_router_b_dtypes else "NOT_OBSERVED"
     manifest_obj.update(
         adapter.build_v5_manifest_extensions(
             observed_router_weight_dtype=obs_rw,

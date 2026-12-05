@@ -30,6 +30,7 @@ import subprocess
 import sys
 import tempfile
 from typing import Any, Callable, Sequence
+import zlib
 
 _REPO_ROOT = Path(__file__).resolve().parents[1]
 _SRC_DIR = _REPO_ROOT / "src"
@@ -113,6 +114,7 @@ from sili_vertical.codecs_ref import (  # noqa: E402
     validate_no_banned_operators,
     write_slqw4_archive_py,
     write_slqw5_archive_py,
+    write_slqw5_from_payload_file_py,
 )
 from sili_vertical import eka1_adapter as eka1_ad  # noqa: E402
 from sili_vertical.native_bridge import NativeEngine  # noqa: E402
@@ -2261,6 +2263,14 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
             # Zero orphan weight_scale / weight_amax tensors in packed archive!
             require(not any(k.endswith(("_weight_scale", "_weight_amax", "_scale_inv", "_scale_2", "_outer_scale_denominator")) for k in v5_ldr.tensors),
                     "CHK_ORPHAN_SCALE", str(sorted(v5_ldr.tensors.keys())))
+            # Every packed tensor (including 4-D MXFP4 `*_blocks` expert slice!) must record truthful upstream_dtype!
+            v5_t_by_name = {t["name"]: t for t in v5_ldr.manifest["tensors"]}
+            require(
+                all(isinstance(t.get("upstream_dtype"), str) and len(t["upstream_dtype"]) > 0 for t in v5_ldr.manifest["tensors"])
+                and v5_t_by_name["model.layers.1.mlp.experts.gate_up_proj.expert_0"]["upstream_dtype"] == "U8",
+                "CHK_MXFP4_4D_UPSTREAM_DTYPE",
+                str(v5_t_by_name.get("model.layers.1.mlp.experts.gate_up_proj.expert_0")),
+            )
             require(v5_ldr.tensors["model.layers.0.experts.down_proj.expert_0"][2] == CODEC_D4_SHIFT256_H64, "CHK_MOE_CODEC", "not D4")
             dq_exp0 = v5_ldr.dequant_tensor_f32("model.layers.0.experts.down_proj.expert_0")
             require(len(dq_exp0) == 256 and all(math.isfinite(x) for x in dq_exp0), "CHK_DEQUANT", "bad dequant")
@@ -2488,6 +2498,37 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
             "  raise SystemExit('MISS:LSUM')\n"
             "except mod.SiliVerticalError as e:\n"
             "  if e.code != 'SLQW5_BAD_HEADER': raise SystemExit(f'CODE:LSUM:{e.code}')\n"
+            "import hashlib, pathlib, tempfile, zlib\n"
+            "with tempfile.TemporaryDirectory(prefix='sv_sa_w_') as _satd:\n"
+            "  _sap = pathlib.Path(_satd) / 'pay.bin'\n"
+            "  _payb = b'\\x00' * 64\n"
+            "  _sap.write_bytes(_payb)\n"
+            "  _pcrc = zlib.crc32(_payb) & 0xFFFFFFFF\n"
+            "  _psha = hashlib.sha256(_payb).digest()\n"
+            "  _tm = [{'name': 'n', 'offset': 0, 'nbytes': 64, 'codec': 'FP32_RAW', 'codec_id': 5, 'placement': 'GPU', 'shape': [16]}]\n"
+            "  for _bad_sku in (99, True):\n"
+            "    try:\n"
+            "      mod.write_slqw5_from_payload_file_py(\n"
+            "        pathlib.Path(_satd) / f'bad_{_bad_sku}.slqw', _sap, 64, _pcrc, _psha, _tm,\n"
+            "        family_id=1, attn_mask=1, ssm_kind=1, ffn_act=1, n_global_attn_layers=10, n_ssm_layers=30,\n"
+            "        swa_window=0, global_head_dim=256, sku_id=_bad_sku)\n"
+            "      raise SystemExit(f'MISS:SKU_{_bad_sku}')\n"
+            "    except mod.SiliVerticalError as e:\n"
+            "      if e.code != 'SLQW_BAD_SKU': raise SystemExit(f'CODE:SKU:{e.code}')\n"
+            "  _ok_sa = pathlib.Path(_satd) / 'arch_none.slqw'\n"
+            "  mod.write_slqw5_from_payload_file_py(\n"
+            "    _ok_sa, _sap, 64, _pcrc, _psha, _tm,\n"
+            "    family_id=1, attn_mask=1, ssm_kind=1, ffn_act=1, n_global_attn_layers=10, n_ssm_layers=30,\n"
+            "    swa_window=0, global_head_dim=256, arch=None)\n"
+            "  _sv = mod.verify_slqw_file_streaming(_ok_sa)\n"
+            "  if _sv['header']['num_layers'] != 40 or _sv['manifest']['codec_histogram'] != {'FP32_RAW': 1}:\n"
+            "    raise SystemExit(f'BAD_SA_ARCH_NONE:{_sv}')\n"
+            "for _nf in (float('nan'), float('inf')):\n"
+            "  try:\n"
+            "    mod._quantize_tensor_bytes([_nf], 'FP32_RAW')\n"
+            "    raise SystemExit('MISS:FP32_NF')\n"
+            "  except mod.SiliVerticalError as e:\n"
+            "    if e.code != 'WEIGHT_NONFINITE': raise SystemExit(f'CODE:FP32_NF:{e.code}')\n"
             "print('SA_STRICT_OK')\n"
         )
         sa_proc = subprocess.run(
@@ -2500,6 +2541,140 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
             f"rc={sa_proc.returncode} out={sa_proc.stdout!r} err={sa_proc.stderr!r}",
         )
         v5_neg.append("STANDALONE_STRICT_JSON_AND_HDR_PARITY")
+
+        # P2-2: codecs_ref.write_slqw5_archive_py & write_slqw5_from_payload_file_py emit exact codec_histogram -> read_and_verify_slqw5 PASS
+        p_gen_v5 = td / "generic_v5_hist.slqw"
+        gen_raw_b = struct.pack("<16f", *[0.25] * 16)
+        gen_tmeta = [{
+            "name": "model.norm.weight", "codec": "FP32_RAW", "codec_id": CODEC_FP32_RAW,
+            "placement": "GPU", "shape": [16], "offset": 0, "nbytes": len(gen_raw_b),
+        }]
+        write_slqw5_archive_py(
+            p_gen_v5, gen_raw_b, gen_tmeta,
+            family_id=FAMILY_IDS["qwen4_moe"], attn_mask=ATTN_MASK_GLOBAL,
+            ssm_kind=SSM_KIND_IDS["gdn"], ffn_act=FFN_ACT_IDS["silu"],
+            n_global_attn_layers=10, n_ssm_layers=30, swa_window=0, global_head_dim=256,
+        )
+        gen_ver = eka1_ad.read_and_verify_slqw5(p_gen_v5)
+        require(
+            gen_ver["manifest"]["codec_histogram"] == {"FP32_RAW": 1}
+            and gen_ver["v5_ext"]["family_id"] == FAMILY_IDS["qwen4_moe"],
+            "CHK_GEN_V5_CODEC_HIST",
+            str(gen_ver["manifest"]),
+        )
+        p_gen_pay = td / "generic_v5_pay.bin"
+        p_gen_pay.write_bytes(gen_raw_b)
+        p_gen_v5_file = td / "generic_v5_from_file.slqw"
+        write_slqw5_from_payload_file_py(
+            p_gen_v5_file, p_gen_pay, len(gen_raw_b),
+            zlib.crc32(gen_raw_b) & 0xFFFFFFFF, hashlib.sha256(gen_raw_b).digest(), gen_tmeta,
+            family_id=FAMILY_IDS["qwen4_moe"], attn_mask=ATTN_MASK_GLOBAL,
+            ssm_kind=SSM_KIND_IDS["gdn"], ffn_act=FFN_ACT_IDS["silu"],
+            n_global_attn_layers=10, n_ssm_layers=30, swa_window=0, global_head_dim=256,
+        )
+        gen_ver_f = eka1_ad.read_and_verify_slqw5(p_gen_v5_file)
+        require(gen_ver_f["manifest"]["codec_histogram"] == {"FP32_RAW": 1}, "CHK_GEN_V5_FILE_HIST", str(gen_ver_f["manifest"]))
+        v5_neg.append(_expect_error("SLQW5_BAD_MANIFEST", lambda: write_slqw5_archive_py(
+            td / "bad_hist.slqw", gen_raw_b, gen_tmeta,
+            family_id=FAMILY_IDS["qwen4_moe"], attn_mask=ATTN_MASK_GLOBAL,
+            ssm_kind=SSM_KIND_IDS["gdn"], ffn_act=FFN_ACT_IDS["silu"],
+            n_global_attn_layers=10, n_ssm_layers=30, swa_window=0, global_head_dim=256,
+            extra_manifest={"codec_histogram": {"E8_H64": 1}},
+        )))
+        v5_neg.append(_expect_error("SLQW5_BAD_TENSOR", lambda: write_slqw5_archive_py(
+            td / "bad_tcid.slqw", gen_raw_b,
+            [{"name": "n", "codec": "FP32_RAW", "codec_id": CODEC_E8_H64, "offset": 0, "nbytes": 64, "shape": [16]}],
+            family_id=FAMILY_IDS["qwen4_moe"], attn_mask=ATTN_MASK_GLOBAL,
+            ssm_kind=SSM_KIND_IDS["gdn"], ffn_act=FFN_ACT_IDS["silu"],
+            n_global_attn_layers=10, n_ssm_layers=30, swa_window=0, global_head_dim=256,
+        )))
+        v5_neg.append(_expect_error("SLQW_BAD_SKU", lambda: write_slqw5_archive_py(
+            td / "bad_sku_bool.slqw", gen_raw_b, gen_tmeta,
+            family_id=FAMILY_IDS["qwen4_moe"], attn_mask=ATTN_MASK_GLOBAL,
+            ssm_kind=SSM_KIND_IDS["gdn"], ffn_act=FFN_ACT_IDS["silu"],
+            n_global_attn_layers=10, n_ssm_layers=30, swa_window=0, global_head_dim=256,
+            sku_id=True,  # type: ignore[arg-type]
+        )))
+
+        # P2-3: Slqw5ArchiveLoader rejects tampered manifest v5_ext and inconsistent EKA-1 layer_indices
+        def _rewrite_v5_manifest(src_arc: Path, dst_arc: Path, mutator: Any) -> None:
+            blob = src_arc.read_bytes()
+            hdr_struct = struct.Struct("<21I4Q4I32s8I60s")
+            u = list(hdr_struct.unpack_from(blob, 0))
+            m_off, m_len, p_off, p_len = u[21], u[22], u[23], u[24]
+            m_obj = load_json_strict_bytes(blob[m_off : m_off + m_len])
+            mutator(m_obj)
+            m_raw = canonical_json_bytes(m_obj)
+            new_m_len = len(m_raw)
+            new_p_off = ((256 + new_m_len + 63) // 64) * 64
+            pad = b"\x00" * (new_p_off - (256 + new_m_len))
+            pay_b = blob[p_off : p_off + p_len]
+            m_crc = zlib.crc32(m_raw) & 0xFFFFFFFF
+            p_crc = zlib.crc32(pay_b) & 0xFFFFFFFF
+            u[21], u[22], u[23], u[24] = 256, new_m_len, new_p_off, len(pay_b)
+            u[25] = p_crc
+            u[26] = eka1_ad.iris_fmix32_py(p_crc ^ m_crc)
+            u[27] = eka1_ad.iris_fmix32_py(u[26] ^ len(pay_b))
+            u[28] = m_crc
+            u[29] = hashlib.sha256(pay_b).digest()
+            dst_arc.write_bytes(hdr_struct.pack(*u) + m_raw + pad + pay_b)
+
+        p_tamper_v5ext = td / "tamper_v5ext.slqw"
+        _rewrite_v5_manifest(p_gen_v5, p_tamper_v5ext, lambda m: m["v5_ext"].update({"family_id": 999, "n_global_attn_layers": 0}))
+        v5_neg.append(_expect_error("SLQW_V5_EXT_MISMATCH", lambda: Slqw5ArchiveLoader(p_tamper_v5ext, engine=engine)))
+
+        p_eka1_overlap = td / "eka1_overlap_idx.slqw"
+        _rewrite_v5_manifest(
+            eka1_arc_p, p_eka1_overlap,
+            lambda m: m["mamba2_ext"].update({"layer_indices": [5] + m["mamba2_ext"]["layer_indices"][1:]}),
+        )
+        v5_neg.append(_expect_error("SLQW_BAD_MLA_CONTRACT", lambda: Slqw5ArchiveLoader(p_eka1_overlap, engine=engine)))
+
+        p_eka1_no_lme = td / "eka1_no_lme.slqw"
+        _rewrite_v5_manifest(eka1_arc_p, p_eka1_no_lme, lambda m: m.pop("latent_moe_ext"))
+        v5_neg.append(_expect_error("SLQW_BAD_MLA_CONTRACT", lambda: Slqw5ArchiveLoader(p_eka1_no_lme, engine=engine)))
+
+        p_eka1_bad_m2_len = td / "eka1_bad_m2_len.slqw"
+        _rewrite_v5_manifest(eka1_arc_p, p_eka1_bad_m2_len, lambda m: m["mamba2_ext"].update({"layer_indices": [0, 2]}))
+        v5_neg.append(_expect_error("SLQW_BAD_MLA_CONTRACT", lambda: Slqw5ArchiveLoader(p_eka1_bad_m2_len, engine=engine)))
+
+        # P2-4: rope_scaling validation (positive YaRN parity + fail-closed rejection on bad values/types/keys)
+        yarn_ok_rs = {
+            "type": "yarn", "factor": 16, "original_max_position_embeddings": 4096,
+            "beta_fast": 32, "beta_slow": 1, "mscale": 1.0, "mscale_all_dim": 1.0,
+        }
+        eka1_yarn_src = td / "eka1_yarn_ok"
+        eka1_yarn_src.mkdir()
+        (eka1_yarn_src / "config.json").write_text(json.dumps({**eka1_cfg_base, "rope_scaling": yarn_ok_rs}), encoding="utf-8")
+        (eka1_yarn_src / "tokenizer.json").write_text(_mock_tok_json, encoding="utf-8")
+        (eka1_yarn_src / "model.safetensors").write_bytes((eka1_f32_src / "model.safetensors").read_bytes())
+        eka1_yarn_out = td / "eka1_yarn_out"
+        run_live_pack(
+            slug="silieka1_26b_v2", model_dir=eka1_yarn_src, out_dir=eka1_yarn_out, namespace="example-org",
+            confirm_paid_run=True, prefer_torch=False, env={"HF_JOB_ID": "job-yarn-ok"},
+        )
+        yarn_ver = eka1_ad.read_and_verify_slqw5(eka1_yarn_out / "silieka1_26b_v2.slqw")
+        require(yarn_ver["manifest"]["mla_ext"]["rope_scaling"] == yarn_ok_rs, "CHK_YARN_ROPE_SCALING", str(yarn_ver["manifest"]["mla_ext"]))
+        for bad_rs_tag, bad_rs_obj in (
+            ("neg_factor", {"type": "yarn", "factor": -5.0, "beta_fast": "bad"}),
+            ("bool_factor", {"type": "yarn", "factor": True}),
+            ("bad_type", {"type": "bogus_rope", "factor": 4}),
+            ("inverted_beta", {"type": "yarn", "factor": 16, "beta_fast": 1, "beta_slow": 32}),
+            ("unknown_key", {"type": "yarn", "factor": 16, "evil_key": 1}),
+            ("empty_dict", {}),
+        ):
+            bad_rs_dir = td / f"eka1_bad_rs_{bad_rs_tag}"
+            bad_rs_dir.mkdir()
+            (bad_rs_dir / "config.json").write_text(json.dumps({**eka1_cfg_base, "rope_scaling": bad_rs_obj}), encoding="utf-8")
+            (bad_rs_dir / "tokenizer.json").write_text(_mock_tok_json, encoding="utf-8")
+            (bad_rs_dir / "model.safetensors").write_bytes((eka1_f32_src / "model.safetensors").read_bytes())
+            v5_neg.append(_expect_error("BAD_CONFIG", lambda _d=bad_rs_dir, _t=bad_rs_tag: run_live_pack(
+                slug="silieka1_26b_v2", model_dir=_d, out_dir=td / f"out_bad_rs_{_t}",
+                namespace="example-org", confirm_paid_run=True, prefer_torch=False, env={"HF_JOB_ID": "job-rs"},
+            )))
+        # Residual FP32_RAW finiteness guard in package _quantize_tensor_bytes
+        v5_neg.append(_expect_error("WEIGHT_NONFINITE", lambda: _quantize_tensor_bytes([float("nan")], "FP32_RAW")))
+        v5_neg.append(_expect_error("WEIGHT_NONFINITE", lambda: _quantize_tensor_bytes([float("inf")], "FP32_RAW")))
 
         # Strict config int/float coercion (reject bool/str/negative num_hidden_layers & bool/non-positive rope_theta)
         eka1_sp = next(s for s in PHASE1_FAMILIES if s.slug == "silieka1_26b_v2")
@@ -3567,7 +3742,7 @@ def test_v5_adapters_and_packer_cpu(engine: NativeEngine) -> dict[str, Any]:
         )
         v5_neg.append("CHK_PS_FAIL_CLOSED_NAME_AND_STR_STATUS")
 
-    require(len(v5_neg) >= 95, "V5_NEG_COUNT", f"expected >= 95 v5/adapter negative controls, got {len(v5_neg)}")
+    require(len(v5_neg) >= 115, "V5_NEG_COUNT", f"expected >= 115 v5/adapter negative controls, got {len(v5_neg)}")
     return {
         "slqw_v5_families_c11_verified": len(PHASE1_FAMILIES),
         "a1_geglu_err": round(err_geglu, 9),
