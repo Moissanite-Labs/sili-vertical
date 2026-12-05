@@ -539,6 +539,7 @@ static int test_v5_container_and_adapters_a1_a4(void) {
     if (dir == NULL) return fail_msg("mkdtemp v5 failed");
     char p_ok[256], p_eka1[256], p_bad_fam[256], p_bad_fam11[256], p_bad_res[256];
     char p_bad_mask[256], p_bad_mla_mask[256], p_bad_mla_ghd[256];
+    char p_bad_mla_nglob[256], p_bad_lsum[256];
     snprintf(p_ok, sizeof(p_ok), "%s/ok_v5.slqw", dir);
     snprintf(p_eka1, sizeof(p_eka1), "%s/eka1_v5.slqw", dir);
     snprintf(p_bad_fam, sizeof(p_bad_fam), "%s/bad_fam.slqw", dir);
@@ -547,6 +548,8 @@ static int test_v5_container_and_adapters_a1_a4(void) {
     snprintf(p_bad_mask, sizeof(p_bad_mask), "%s/bad_mask.slqw", dir);
     snprintf(p_bad_mla_mask, sizeof(p_bad_mla_mask), "%s/bad_mla_mask.slqw", dir);
     snprintf(p_bad_mla_ghd, sizeof(p_bad_mla_ghd), "%s/bad_mla_ghd.slqw", dir);
+    snprintf(p_bad_mla_nglob, sizeof(p_bad_mla_nglob), "%s/bad_mla_nglob.slqw", dir);
+    snprintf(p_bad_lsum, sizeof(p_bad_lsum), "%s/bad_lsum.slqw", dir);
     uint8_t pay[128];
     for (size_t i = 0; i < sizeof(pay); ++i) pay[i] = (uint8_t)(i ^ 0x5AU);
     if (build_temp_slqw5(p_ok, pay, sizeof(pay), SV_FAMILY_GEMMA4_DENSE,
@@ -621,8 +624,23 @@ static int test_v5_container_and_adapters_a1_a4(void) {
     }
     if (sv_slqw_open(p_bad_mla_ghd, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 MLA global_head_dim=0 not rejected");
 
+    /* MLA archive with zero n_global_attn_layers must fail closed */
+    if (build_temp_slqw5_ext(p_bad_mla_nglob, pay, sizeof(pay), SV_FAMILY_EKA1_MLA_LATENT_MOE,
+                             eka1_mask, SV_SSM_MAMBA2, SV_ACT_SILU, 0U, 23U, 0U, 320U) != 0) {
+        return fail_msg("build bad_mla_nglob v5 failed");
+    }
+    if (sv_slqw_open(p_bad_mla_nglob, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 MLA n_global_attn_layers=0 not rejected");
+
+    /* Cross-family layer sum n_global + n_ssm > num_layers (60) must fail closed */
+    if (build_temp_slqw5_ext(p_bad_lsum, pay, sizeof(pay), SV_FAMILY_GOEDEL_GDN_DENSE,
+                             SV_ATTN_MASK_GLOBAL, SV_SSM_GDN, SV_ACT_SILU, 20U, 45U, 0U, 256U) != 0) {
+        return fail_msg("build bad_lsum v5 failed");
+    }
+    if (sv_slqw_open(p_bad_lsum, &mm) != SV_ERR_BAD_HEADER) return fail_msg("v5 n_global+n_ssm > num_layers not rejected");
+
     unlink(p_ok); unlink(p_eka1); unlink(p_bad_fam); unlink(p_bad_fam11);
-    unlink(p_bad_res); unlink(p_bad_mask); unlink(p_bad_mla_mask); unlink(p_bad_mla_ghd); rmdir(dir);
+    unlink(p_bad_res); unlink(p_bad_mask); unlink(p_bad_mla_mask); unlink(p_bad_mla_ghd);
+    unlink(p_bad_mla_nglob); unlink(p_bad_lsum); rmdir(dir);
 
     /* 2. Adapter A1: GeGLU, ReLU^2, ClampedSwiGLU, Logit Softcap + NaN/param guards */
     float g[4] = {-2.0f, 0.0f, 1.5f, 10.0f};

@@ -59,8 +59,10 @@ from .codecs_ref import (
     nvfp4_unpack_py,
     pack_d4_shift256_h64_py,
     pack_e8_h64_py,
+    pack_mxfp8_g32_py,
     unpack_d4_shift256_h64_py,
     unpack_e8_h64_py,
+    unpack_mxfp8_g32_py,
     validate_no_banned_operators,
 )
 
@@ -280,15 +282,23 @@ def _reject_nonfinite_json(tok: str) -> Any:
     raise Eka1AdapterError("JSON_NONFINITE", f"non-finite JSON constant rejected: {tok!r}")
 
 
+def _parse_int_bounded(tok: str) -> int:
+    if len(tok) > 4096:
+        raise Eka1AdapterError("JSON_INT_DIGITS", "integer token exceeds 4096 digits")
+    return int(tok)
+
+
 def _parse_float_finite(tok: str) -> float:
     val = float(tok)
     if not math.isfinite(val):
         raise Eka1AdapterError("JSON_NONFINITE", f"non-finite JSON float rejected: {tok!r}")
+    if val == 0.0 and any(ch in "123456789" for ch in tok.lower().split("e")[0]):
+        raise Eka1AdapterError("JSON_FLOAT_UNDERFLOW", f"underflow to 0.0: {tok!r}")
     return val
 
 
 def load_json_strict_bytes(raw: bytes, *, allow_crlf: bool = False) -> Any:
-    """Strict UTF-8 JSON loader rejecting NaN/Inf, duplicate keys, and CRLF by default."""
+    """Strict UTF-8 JSON loader rejecting NaN/Inf, float underflow, >4096-digit ints, duplicate keys, and CRLF by default."""
     require(isinstance(raw, (bytes, bytearray)), "JSON_TYPE", "expected raw bytes")
     require_exact_bool(allow_crlf, "JSON_BAD_ARGS", "allow_crlf")
     data = bytes(raw)
@@ -301,6 +311,7 @@ def load_json_strict_bytes(raw: bytes, *, allow_crlf: bool = False) -> Any:
             data.decode("utf-8"),
             object_pairs_hook=_reject_duplicate_pairs,
             parse_constant=_reject_nonfinite_json,
+            parse_int=_parse_int_bounded,
             parse_float=_parse_float_finite,
         )
     except Eka1AdapterError:
@@ -987,15 +998,25 @@ class Eka1MLALatentMoEAdapter:
             "global_head_dim": self.cfg.mla_kv_latent_elems,
         }
 
-    def build_v5_manifest_extensions(self) -> dict[str, Any]:
+    def build_v5_manifest_extensions(
+        self,
+        *,
+        observed_router_weight_dtype: str | None = None,
+        observed_router_bias_dtype: str | None = None,
+    ) -> dict[str, Any]:
         """Structured MLA + LatentMoE + Mamba-2 manifest metadata for runtime & verifier."""
         rms_eps_frac = Fraction(self.cfg.rms_norm_eps_num, self.cfg.rms_norm_eps_den)
         mamba_eps_frac = Fraction(self.cfg.mamba_norm_eps_num, self.cfg.mamba_norm_eps_den)
-        router_promotion = (
-            "BF16_to_FP32_RAW_lossless_upcast"
-            if self.router_codec == "FP32_RAW"
-            else f"BF16_to_{self.router_codec}"
-        )
+        rw_dt = "BF16" if observed_router_weight_dtype is None else observed_router_weight_dtype
+        rb_dt = "F32" if observed_router_bias_dtype is None else observed_router_bias_dtype
+        if rw_dt == "BF16" and self.router_codec == "FP32_RAW":
+            router_promotion = "BF16_to_FP32_RAW_lossless_upcast"
+        elif rw_dt in ("F32", "FP32") and self.router_codec == "FP32_RAW":
+            router_promotion = f"{rw_dt}_to_FP32_RAW_exact_copy"
+        elif rw_dt == "NOT_OBSERVED":
+            router_promotion = "NOT_OBSERVED"
+        else:
+            router_promotion = f"{rw_dt}_to_{self.router_codec}"
         return {
             "header_contract": dict(HEADER_ABI_CONTRACT),
             "mla_ext": {
@@ -1014,7 +1035,7 @@ class Eka1MLALatentMoEAdapter:
                 "qk_layernorm": self.cfg.qk_layernorm,
                 "rms_norm_eps_fraction": f"{rms_eps_frac.numerator}/{rms_eps_frac.denominator}",
                 "rotary_interleaved": self.cfg.rotary_interleaved,
-                "megatron_even_odd_to_halves_rope": self.cfg.rotary_interleaved,
+                "megatron_interleaved_pair_rope": self.cfg.rotary_interleaved,
                 "rope_pairing_mode": "interleaved_even_odd" if self.cfg.rotary_interleaved else "half_split",
                 "rope_scaling": {
                     "type": "yarn",
@@ -1042,10 +1063,10 @@ class Eka1MLALatentMoEAdapter:
                 "routed_scaling_factor": str(
                     Fraction(self.cfg.routed_scaling_factor_num, self.cfg.routed_scaling_factor_den)
                 ),
-                "router_weight_upstream_dtype": "BF16",
+                "router_weight_upstream_dtype": rw_dt,
                 "router_weight_codec": self.router_codec,
                 "router_weight_promotion": router_promotion,
-                "router_bias_upstream_dtype": "F32",
+                "router_bias_upstream_dtype": rb_dt,
                 "router_bias_codec": "FP32_RAW",
                 "upstream_config_has_moe_router_dtype": False,
             },
@@ -2031,6 +2052,13 @@ class CrossShardScaleResolver:
                 "UNCONSUMED_WEIGHT_SCALE",
                 f"same-shard scale {sample!r} never consumed by {self.same_shard_aux[sample]!r}",
             )
+        unconsumed_prefetched = sorted(self.prefetched_raw.keys())
+        if unconsumed_prefetched:
+            sample = unconsumed_prefetched[0]
+            raise Eka1AdapterError(
+                "UNCONSUMED_WEIGHT_SCALE",
+                f"prefetched companion scale {sample!r} never consumed",
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -2093,48 +2121,13 @@ def unpack_e8_h64_block(buf33: bytes | memoryview) -> list[float]:
 
 
 def pack_mxfp8_g32(vals: Sequence[float]) -> bytes:
-    require(len(vals) > 0 and (len(vals) % 32) == 0, "ERR_BLOCK_ALIGN", "MXFP8_G32 requires positive multiple of 32")
-    checked = [require_finite_float(v, "MXFP8_NAN_INPUT", "vals") for v in vals]
-    out = bytearray()
-    for g in range(len(checked) // 32):
-        blk = checked[g * 32 : (g + 1) * 32]
-        amax = max(abs(v) for v in blk)
-        exp_e = 127 if amax == 0.0 else max(0, min(254, int(math.ceil(math.log2(max(amax / 448.0, 2.0 ** -126)))) + 127))
-        sc = math.ldexp(1.0, exp_e - 127)
-        out.append(exp_e)
-        inv = 1.0 / sc
-        for v in blk:
-            s_v = max(-448.0, min(448.0, v * inv))
-            sign = 0x80 if s_v < 0.0 else 0x00
-            a = abs(s_v)
-            if a == 0.0:
-                out.append(0x00)
-            elif a < 2.0 ** -6:
-                mant = min(7, int(round(a / (2.0 ** -9))))
-                out.append((sign | mant) if mant > 0 else 0x00)
-            else:
-                e = max(1, min(15, int(math.floor(math.log2(a))) + 7))
-                mant = int(round((a / (2.0 ** (e - 7)) - 1.0) * 8.0))
-                if mant >= 8:
-                    mant, e = 0, e + 1
-                if e >= 15 and mant >= 7:
-                    e, mant = 15, 6
-                out.append(sign | (e << 3) | mant)
-    return bytes(out)
+    """Pack finite floats via unified `codecs_ref.pack_mxfp8_g32_py`."""
+    return pack_mxfp8_g32_py(vals)
 
 
 def unpack_mxfp8_g32(buf: bytes | memoryview) -> list[float]:
-    require((len(buf) % 33) == 0, "ERR_BLOCK_ALIGN", "MXFP8_G32 bytes must be multiple of 33")
-    out: list[float] = []
-    for off in range(0, len(buf), 33):
-        exp_e = buf[off]
-        require(exp_e != 255, "FP8_NAN_SCALE", "UE8M0 NaN exponent in MXFP8_G32")
-        sc = math.ldexp(1.0, exp_e - 127)
-        for j in range(32):
-            b = buf[off + 1 + j]
-            require((b & 0x7F) != 0x7F, "FP8_NAN_VALUE", "FP8 NaN value in MXFP8_G32")
-            out.append(FP8_E4M3FN_LUT[b] * sc)
-    return out
+    """Unpack MXFP8_G32 via unified `codecs_ref.unpack_mxfp8_g32_py`."""
+    return unpack_mxfp8_g32_py(buf)
 
 
 def pack_tensor_by_codec(vals: Sequence[float], codec: str) -> bytes:
@@ -2382,12 +2375,28 @@ def write_slqw5_eka1(
     p_sha_h = hashlib.sha256()
     payload_bytes = 0
     ordered_chunks: list[tuple[int, bytes | bytearray | memoryview]] = []
+    obs_router_w_dtypes: set[str] = set()
+    obs_router_b_dtypes: set[str] = set()
 
     for ent, raw in tensors_payload:
         require(ent.codec is not None and ent.placement != "STRIPPED", "SLQW_STRIPPED_WRITE", ent.name)
         require(type(ent.name) is str and len(ent.name) > 0, "SLQW_BAD_TENSOR_TABLE", "empty tensor name")
         require(ent.name not in seen_names, "SLQW_DUP_TENSOR", f"duplicate tensor name {ent.name!r}")
         seen_names.add(ent.name)
+        require(
+            type(ent.dtype) is str and ent.dtype in ALLOWED_WEIGHT_DTYPES,
+            "ERR_WEIGHT_DTYPE",
+            f"{ent.name}: disallowed upstream weight dtype {ent.dtype!r}",
+        )
+        if ent.role == "router_bias":
+            require(
+                ent.dtype in ("F32", "FP32"),
+                "ERR_ROUTER_BIAS_DTYPE",
+                f"{ent.name}: router bias must be F32/FP32, got {ent.dtype!r}",
+            )
+            obs_router_b_dtypes.add(ent.dtype)
+        elif ent.role == "router_weight":
+            obs_router_w_dtypes.add(ent.dtype)
         require(isinstance(raw, (bytes, bytearray, memoryview)), "SLQW_BAD_TENSOR_SIZE", f"{ent.name}: raw not bytes")
         exp_packed = _ceil_mul_frac(ent.num_params, CODEC_RATES[ent.codec][0])
         require(
@@ -2420,6 +2429,7 @@ def write_slqw5_eka1(
             "codec": ent.codec,
             "codec_id": CODEC_ID_MAP[ent.codec],
             "placement": ent.placement,
+            "upstream_dtype": ent.dtype,
             "shape": list(ent.shape),
             "offset": off,
             "nbytes": raw_len,
@@ -2454,7 +2464,14 @@ def write_slqw5_eka1(
         "codec_histogram": dict(sorted(codec_hist.items())),
         "tensors": tensors_meta,
     }
-    manifest_obj.update(adapter.build_v5_manifest_extensions())
+    obs_rw = "|".join(sorted(obs_router_w_dtypes)) if obs_router_w_dtypes else None
+    obs_rb = "|".join(sorted(obs_router_b_dtypes)) if obs_router_b_dtypes else None
+    manifest_obj.update(
+        adapter.build_v5_manifest_extensions(
+            observed_router_weight_dtype=obs_rw,
+            observed_router_bias_dtype=obs_rb,
+        )
+    )
 
     manifest_raw = canonical_json_bytes(manifest_obj)
     m_off = SLQW_HEADER_BYTES
@@ -2596,6 +2613,11 @@ def _validate_slqw5_manifest(
             "SLQW_BAD_MLA_CONTRACT",
             f"MLA archive attn_mask=0x{header_v5_ext['attn_mask']:02x} must set GLOBAL|K_EQ_V|MLA (0x25)",
         )
+        require(
+            header_v5_ext["n_global_attn_layers"] > 0,
+            "SLQW_BAD_MLA_CONTRACT",
+            f"MLA archive n_global_attn_layers must be > 0, got {header_v5_ext['n_global_attn_layers']}",
+        )
         mla_ext = manifest.get("mla_ext")
         require(isinstance(mla_ext, dict), "SLQW_BAD_MLA_CONTRACT", "MLA archive missing mla_ext")
         kv_rank = require_exact_int(mla_ext.get("kv_lora_rank"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.kv_lora_rank")
@@ -2651,6 +2673,14 @@ def _validate_slqw5_manifest(
 
         plc = t["placement"]
         require(type(plc) is str and plc in ("GPU", "CPU"), "SLQW_BAD_TENSOR_TABLE", f"{tname}: bad placement {plc!r}")
+
+        if "upstream_dtype" in t:
+            udt = t["upstream_dtype"]
+            require(
+                type(udt) is str and (udt in SAFETENSORS_DTYPE_BYTES or udt == "FP32"),
+                "ERR_WEIGHT_DTYPE",
+                f"{tname}: bad upstream_dtype {udt!r}",
+            )
 
         raw_sh = t["shape"]
         require(isinstance(raw_sh, list) and len(raw_sh) >= 1, "SLQW_BAD_TENSOR_TABLE", f"{tname}: bad shape")
@@ -2744,6 +2774,19 @@ def read_and_verify_slqw5(
             "SLQW_BAD_HEADER",
             f"n_global ({n_global}) + n_ssm ({n_ssm}) exceeds num_layers ({num_layers})",
         )
+        if fam_id == EKA1_FAMILY_ID or (attn_mask & ATTN_MASK_MLA) != 0:
+            req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
+            require(
+                (attn_mask & req_mla) == req_mla,
+                "SLQW_BAD_MLA_CONTRACT",
+                f"MLA archive attn_mask=0x{attn_mask:02x} must set GLOBAL|K_EQ_V|MLA (0x25)",
+            )
+            require(g_hd > 0, "SLQW_BAD_MLA_CONTRACT", f"MLA archive global_head_dim must be > 0, got {g_hd}")
+            require(
+                n_global > 0,
+                "SLQW_BAD_MLA_CONTRACT",
+                f"MLA archive n_global_attn_layers must be > 0, got {n_global}",
+            )
         if n_global > 0:
             require(g_hd > 0, "SLQW_BAD_HEADER", f"global_head_dim must be > 0 when n_global_attn_layers={n_global}")
 
@@ -2955,15 +2998,22 @@ def apply_megatron_mla_rope(
     *,
     rotary_interleaved: bool = False,
 ) -> list[float]:
-    """Apply MLA RoPE honoring `rotary_interleaved` (half-split vs interleaved even/odd)."""
+    """Apply MLA RoPE honoring `rotary_interleaved` (half-split vs in-place interleaved even/odd pairs)."""
     require_exact_bool(rotary_interleaved, "ERR_BAD_CONFIG", "rotary_interleaved")
     d = len(vec)
     require(d > 0 and (d % 2) == 0 and len(cos_p) == d and len(sin_p) == d, "ERR_MLA_DIM_MISMATCH", "bad RoPE vec")
     half = d // 2
     if rotary_interleaved:
-        ordered = [float(vec[2 * i]) for i in range(half)] + [float(vec[2 * i + 1]) for i in range(half)]
-    else:
-        ordered = [float(v) for v in vec]
+        out = [0.0] * d
+        for i in range(half):
+            x_e = float(vec[2 * i])
+            x_o = float(vec[2 * i + 1])
+            c_i = float(cos_p[i])
+            s_i = float(sin_p[i])
+            out[2 * i] = x_e * c_i - x_o * s_i
+            out[2 * i + 1] = x_o * c_i + x_e * s_i
+        return out
+    ordered = [float(v) for v in vec]
     rot_half = [-ordered[half + i] for i in range(half)] + [ordered[i] for i in range(half)]
     return [ordered[i] * cos_p[i] + rot_half[i] * sin_p[i] for i in range(d)]
 

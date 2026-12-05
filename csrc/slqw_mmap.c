@@ -224,11 +224,17 @@ static int parse_slqw4_header(const uint8_t *raw, uint64_t file_size, sv_slqw_he
         if (hdr->ffn_act < SV_ACT_SILU || hdr->ffn_act > SV_ACT_CLAMPED_SWIGLU) {
             return SV_ERR_BAD_HEADER;
         }
-        /* Fail-closed MLA compressed-KV contract: GLOBAL | K_EQ_V | MLA (0x25) and positive global_head_dim. */
+        /* Cross-family layer invariant: n_global_attn_layers + n_ssm_layers <= num_layers (overflow-safe). */
+        if ((uint64_t)hdr->n_global_attn_layers + (uint64_t)hdr->n_ssm_layers > (uint64_t)hdr->num_layers) {
+            return SV_ERR_BAD_HEADER;
+        }
+        /* Fail-closed MLA compressed-KV contract: GLOBAL | K_EQ_V | MLA (0x25), positive global_head_dim and n_global_attn_layers. */
         if (hdr->family_id == SV_FAMILY_EKA1_MLA_LATENT_MOE ||
             (hdr->attn_mask & SV_ATTN_MASK_MLA) != 0U) {
             const uint32_t req_mla = SV_ATTN_MASK_GLOBAL | SV_ATTN_MASK_K_EQ_V | SV_ATTN_MASK_MLA;
-            if ((hdr->attn_mask & req_mla) != req_mla || hdr->global_head_dim == 0U) {
+            if ((hdr->attn_mask & req_mla) != req_mla ||
+                hdr->global_head_dim == 0U ||
+                hdr->n_global_attn_layers == 0U) {
                 return SV_ERR_BAD_HEADER;
             }
         }

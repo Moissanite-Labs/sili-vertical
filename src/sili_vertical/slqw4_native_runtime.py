@@ -57,6 +57,7 @@ from .codecs_ref import (
     unpack_d4_shift256_h64_py,
     unpack_d4_shift256_h128_py,
     unpack_e8_h64_py,
+    unpack_mxfp8_g32_py,
     write_slqw4_archive_py,
 )
 from .native_bridge import NativeEngine, SlqwMmapHandle
@@ -2780,10 +2781,10 @@ def reference_greedy_decode_slqw4_py(
 class Slqw5ArchiveLoader:
     """Universal fail-closed C11 mmap loader and codec/adapter dispatcher for .slqw v4 and v5 archives.
 
-    Validates the 256-byte header, IEEE CRC-32, manifest architecture/v5_ext schema, MLA compressed-KV
-    routing contract when present, and every tensor slice across all 10 family IDs (11 Phase-1 specs),
-    exposing zero-copy slice reads and CPU dequantization across every v4/v5 codec (including A4 D4/4D4*
-    and D4_SHIFT256_H128).
+    Validates the 256-byte header, IEEE CRC-32, manifest architecture/v5_ext schema, mandatory MLA
+    compressed-KV routing contract for MLA archives, and every tensor slice across all 10 family IDs
+    (11 Phase-1 specs), exposing zero-copy slice reads and CPU dequantization across every v4/v5 codec
+    (including A4 D4/4D4* and D4_SHIFT256_H128).
     """
 
     def __init__(
@@ -2823,15 +2824,33 @@ class Slqw5ArchiveLoader:
             require(isinstance(self.manifest["architecture"], dict), "MANIFEST_SCHEMA", "architecture must be object")
             require(isinstance(self.manifest["tensors"], list), "MANIFEST_SCHEMA", "tensors must be list")
             if self.v5_ext is not None:
+                require(
+                    self.v5_ext["n_global_attn_layers"] + self.v5_ext["n_ssm_layers"] <= int(self.mm.header.num_layers),
+                    "SLQW5_BAD_HEADER",
+                    (
+                        f"n_global ({self.v5_ext['n_global_attn_layers']}) + n_ssm ({self.v5_ext['n_ssm_layers']}) "
+                        f"exceeds num_layers ({int(self.mm.header.num_layers)})"
+                    ),
+                )
                 is_mla = (
                     self.v5_ext["family_id"] == FAMILY_IDS["eka1_mla_latent_moe"]
                     or (self.v5_ext["attn_mask"] & ATTN_MASK_MLA) != 0
                 )
-                if is_mla and "mla_ext" in self.manifest:
+                if is_mla:
+                    require(
+                        "mla_ext" in self.manifest,
+                        "SLQW_BAD_MLA_CONTRACT",
+                        "MLA archive manifest missing required mla_ext object",
+                    )
                     mla_ext = self.manifest["mla_ext"]
                     require(isinstance(mla_ext, dict), "SLQW_BAD_MLA_CONTRACT", "mla_ext must be an object")
                     kv_rank = require_exact_int(mla_ext.get("kv_lora_rank"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.kv_lora_rank")
                     rope_d = require_exact_int(mla_ext.get("qk_rope_head_dim"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.qk_rope_head_dim")
+                    comp_elems = require_exact_int(
+                        mla_ext.get("compressed_kv_elems_per_tok_per_layer"),
+                        "SLQW_BAD_MLA_CONTRACT",
+                        "mla_ext.compressed_kv_elems_per_tok_per_layer",
+                    )
                     g_kvh = require_exact_int(mla_ext.get("global_kv_heads"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.global_kv_heads")
                     g_hd = require_exact_int(mla_ext.get("global_head_dim"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.global_head_dim")
                     g_keqv = require_exact_bool(mla_ext.get("global_k_eq_v"), "SLQW_BAD_MLA_CONTRACT", "mla_ext.global_k_eq_v")
@@ -2839,14 +2858,19 @@ class Slqw5ArchiveLoader:
                     req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
                     require(
                         (self.v5_ext["attn_mask"] & req_mla) == req_mla
+                        and self.v5_ext["n_global_attn_layers"] > 0
                         and g_kvh == 1
                         and g_keqv is True
                         and kv_rank > 0
                         and rope_d > 0
+                        and comp_elems == kv_rank + rope_d
                         and g_hd == kv_rank + rope_d
                         and self.v5_ext["global_head_dim"] == g_hd,
                         "SLQW_BAD_MLA_CONTRACT",
-                        f"MLA header/manifest stride mismatch (header={self.v5_ext['global_head_dim']}, mla_ext={g_hd})",
+                        (
+                            f"MLA header/manifest stride mismatch (header={self.v5_ext['global_head_dim']}, "
+                            f"mla_ext={g_hd}, compressed={comp_elems}, n_global={self.v5_ext['n_global_attn_layers']})"
+                        ),
                     )
             p_bytes = int(self.mm.payload_bytes)
             self.tensors: dict[str, tuple[int, int, int, tuple[int, ...]]] = {}
@@ -2901,15 +2925,7 @@ class Slqw5ArchiveLoader:
         if cid == CODEC_INT64_RAW:
             return [float(v) for v in struct.unpack(f"<{n_el}q", buf)]
         if cid == CODEC_MXFP8_G32:
-            out: list[float] = []
-            for g in range(n_el // 32):
-                gp = buf[g * 33 : (g + 1) * 33]
-                require(gp[0] != 255, "MXFP8_NAN_SCALE", name)
-                sc = math.ldexp(1.0, gp[0] - 127)
-                for j in range(32):
-                    require((gp[1 + j] & 0x7F) != 0x7F, "FP8_NAN_SCALE", name)
-                    out.append(FP8_E4M3FN_LUT[gp[1 + j]] * sc)
-            return out
+            return unpack_mxfp8_g32_py(buf)
         if cid == CODEC_D4_SHIFT256_H64:
             out = []
             for g in range(n_el // 64):

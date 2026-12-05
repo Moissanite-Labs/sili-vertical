@@ -835,16 +835,23 @@ def parse_slqw_header_py(hdr_bytes: bytes) -> dict[str, Any]:
         return res
     vals = _SLQW5_HDR_STRUCT.unpack(hdr_bytes)
     require(1 <= vals[3] <= 3, "SLQW_BAD_SKU", f"bad sku_id {vals[3]}")
+    num_layers = int(vals[5])
     family_id, attn_mask, ssm_kind, ffn_act = int(vals[30]), int(vals[31]), int(vals[32]), int(vals[33])
     n_global, n_ssm, swa_win, g_hd = int(vals[34]), int(vals[35]), int(vals[36]), int(vals[37])
     require(1 <= family_id <= max(FAMILY_IDS.values()), "SLQW5_BAD_FAMILY", f"bad family_id {family_id}")
     require((attn_mask & ~ATTN_MASK_VALID) == 0, "SLQW5_BAD_ATTN_MASK", f"bad attn_mask 0x{attn_mask:x}")
     require(0 <= ssm_kind <= 2, "SLQW5_BAD_SSM", f"bad ssm_kind {ssm_kind}")
     require(1 <= ffn_act <= 4, "SLQW5_BAD_ACT", f"bad ffn_act {ffn_act}")
+    require(
+        n_global + n_ssm <= num_layers,
+        "SLQW5_BAD_HEADER",
+        f"n_global ({n_global}) + n_ssm ({n_ssm}) exceeds num_layers ({num_layers})",
+    )
     if family_id == FAMILY_IDS["eka1_mla_latent_moe"] or (attn_mask & ATTN_MASK_MLA) != 0:
         req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
         require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
         require(g_hd > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {g_hd}")
+        require(n_global > 0, "SLQW5_BAD_HEADER", f"MLA archive n_global_attn_layers must be > 0, got {n_global}")
     require(vals[38] == b"\x00" * 60, "SLQW5_NONZERO_RESERVED", "v5 trailing 60 bytes must be zero")
     return {
         "magic": int(vals[0]), "version": int(vals[1]), "header_bytes": int(vals[2]),
@@ -896,7 +903,14 @@ def write_slqw5_archive_py(
         req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
         require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
         require(global_head_dim > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {global_head_dim}")
+        require(n_global_attn_layers > 0, "SLQW5_BAD_HEADER", f"MLA archive n_global_attn_layers must be > 0, got {n_global_attn_layers}")
     a = dict(QWEN4_ARCH if arch is None else arch)
+    num_layers_a = require_exact_int(a["num_layers"], "SLQW5_BAD_HEADER", "arch.num_layers")
+    require(
+        n_global_attn_layers >= 0 and n_ssm_layers >= 0 and n_global_attn_layers + n_ssm_layers <= num_layers_a,
+        "SLQW5_BAD_HEADER",
+        f"n_global ({n_global_attn_layers}) + n_ssm ({n_ssm_layers}) exceeds num_layers ({num_layers_a})",
+    )
     sku_name = {SKU_ID_B1: "B1", SKU_ID_B2: "B2", SKU_ID_B2_MAX: "B2-Max"}.get(sku_id)
     require(sku_name is not None, "SLQW_BAD_SKU", f"invalid sku_id={sku_id}")
 
@@ -1005,9 +1019,16 @@ def write_slqw5_from_payload_file_py(
         req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
         require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
         require(global_head_dim > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {global_head_dim}")
+        require(n_global_attn_layers > 0, "SLQW5_BAD_HEADER", f"MLA archive n_global_attn_layers must be > 0, got {n_global_attn_layers}")
     require(len(payload_sha256_bytes) == 32, "SLQW5_BAD_SHA", "payload_sha256_bytes must be 32 bytes")
     require(payload_bytes >= 0 and payload_bytes <= 32 * GIB, "SLQW5_BAD_LEN", f"invalid payload_bytes={payload_bytes}")
     a = dict(QWEN4_ARCH if arch is None else arch)
+    num_layers_a = require_exact_int(a["num_layers"], "SLQW5_BAD_HEADER", "arch.num_layers")
+    require(
+        n_global_attn_layers >= 0 and n_ssm_layers >= 0 and n_global_attn_layers + n_ssm_layers <= num_layers_a,
+        "SLQW5_BAD_HEADER",
+        f"n_global ({n_global_attn_layers}) + n_ssm ({n_ssm_layers}) exceeds num_layers ({num_layers_a})",
+    )
     sku_name = {SKU_ID_B1: "B1", SKU_ID_B2: "B2", SKU_ID_B2_MAX: "B2-Max"}.get(sku_id)
     require(sku_name is not None, "SLQW_BAD_SKU", f"invalid sku_id={sku_id}")
 
@@ -1465,4 +1486,56 @@ def gemv_d4_shift256_h128_py(w_packed: bytes | memoryview, x: Sequence[float], M
             for k in range(128):
                 acc += w128[k] * x[x_off + k]
         out.append(acc)
+    return out
+
+
+def pack_mxfp8_g32_py(vals: Sequence[float]) -> bytes:
+    """Canonical pure-Python MXFP8_G32 packer (33 B / 32 elems: 1 B UE8M0 scale + 32 B FP8 E4M3FN)."""
+    require(len(vals) > 0 and (len(vals) % 32) == 0, "MXFP8_LEN", "MXFP8_G32 requires positive multiple of 32")
+    checked = [require_finite_float(v, "MXFP8_NAN_INPUT", "vals") for v in vals]
+    out = bytearray()
+    for g in range(len(checked) // 32):
+        blk = checked[g * 32 : (g + 1) * 32]
+        amax = max(abs(v) for v in blk)
+        if amax == 0.0:
+            exp_e = 127
+            sc = 1.0
+        else:
+            raw_e = int(math.ceil(math.log2(max(amax / 448.0, 2.0 ** -126))))
+            exp_e = max(0, min(254, raw_e + 127))
+            sc = math.ldexp(1.0, exp_e - 127)
+        out.append(exp_e)
+        inv = 1.0 / sc
+        for v in blk:
+            s_v = max(-448.0, min(448.0, v * inv))
+            sign = 0x80 if s_v < 0.0 else 0x00
+            a = abs(s_v)
+            if a == 0.0:
+                out.append(0x00)
+            elif a < 2.0 ** -6:
+                mant = min(7, int(round(a / (2.0 ** -9))))
+                out.append((sign | mant) if mant > 0 else 0x00)
+            else:
+                e = max(1, min(15, int(math.floor(math.log2(a))) + 7))
+                mant = int(round((a / (2.0 ** (e - 7)) - 1.0) * 8.0))
+                if mant >= 8:
+                    mant, e = 0, e + 1
+                if e >= 15 and mant >= 7:
+                    e, mant = 15, 6
+                out.append(sign | (e << 3) | mant)
+    return bytes(out)
+
+
+def unpack_mxfp8_g32_py(buf: bytes | memoryview) -> list[float]:
+    """Canonical pure-Python MXFP8_G32 unpacker (rejects UE8M0 0xFF and FP8 E4M3FN NaN bytes)."""
+    require((len(buf) % 33) == 0, "MXFP8_LEN", "MXFP8_G32 bytes must be multiple of 33")
+    out: list[float] = []
+    for off in range(0, len(buf), 33):
+        exp_e = buf[off]
+        require(exp_e != 255, "MXFP8_NAN_SCALE", "UE8M0 NaN exponent in MXFP8_G32")
+        sc = math.ldexp(1.0, exp_e - 127)
+        for j in range(32):
+            b = buf[off + 1 + j]
+            require((b & 0x7F) != 0x7F, "FP8_NAN_VALUE", "FP8 NaN value in MXFP8_G32")
+            out.append(FP8_E4M3FN_LUT[b] * sc)
     return out

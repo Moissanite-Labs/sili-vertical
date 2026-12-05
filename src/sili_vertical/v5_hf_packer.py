@@ -98,6 +98,7 @@ try:
         pack_d4_shift256_h64_py,
         pack_d4_shift256_h128_py,
         pack_e8_h64_py,
+        pack_mxfp8_g32_py,
         parse_slqw_header_py,
         require,
         require_exact_bool,
@@ -107,6 +108,7 @@ try:
         unpack_d4_shift256_h64_py,
         unpack_d4_shift256_h128_py,
         unpack_e8_h64_py,
+        unpack_mxfp8_g32_py,
         validate_no_banned_operators,
         write_slqw5_from_payload_file_py,
     )
@@ -175,7 +177,10 @@ except ImportError:
 
     def require_finite_float(val: Any, code: str, name: str) -> float:
         require(type(val) in (int, float), code, f"{name} must be int/float, got {type(val).__name__}")
-        f = float(val)
+        try:
+            f = float(val)
+        except OverflowError as exc:
+            raise SiliVerticalError(code, f"{name} overflows float64") from exc
         require(math.isfinite(f), code, f"{name} must be finite, got {val!r}")
         return f
 
@@ -189,15 +194,44 @@ except ImportError:
         return json.dumps(obj, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
 
     def _reject_nonfinite_json(tok: str) -> Any:
-        raise SiliVerticalError("JSON_NONFINITE", f"non-finite JSON constant rejected: {tok!r}")
+        raise SiliVerticalError("JSON_BAD_CONST", f"non-finite JSON constant rejected: {tok!r}")
+
+    def _reject_dup_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for k, v in pairs:
+            require(k not in out, "JSON_DUP_KEY", f"duplicate JSON key: {k!r}")
+            out[k] = v
+        return out
+
+    def _parse_int_bounded(raw_s: str) -> int:
+        require(len(raw_s) <= 4096, "JSON_INT_DIGITS", "integer token exceeds 4096 digits")
+        return int(raw_s)
+
+    def _parse_float_finite(raw_s: str) -> float:
+        val = float(raw_s)
+        require(math.isfinite(val), "JSON_FLOAT_NONFINITE", f"non-finite float token: {raw_s!r}")
+        if val == 0.0 and any(ch in "123456789" for ch in raw_s.lower().split("e")[0]):
+            raise SiliVerticalError("JSON_FLOAT_UNDERFLOW", f"underflow to 0.0: {raw_s!r}")
+        return val
 
     def load_json_strict_bytes(raw: bytes) -> Any:
+        require(b"\r" not in raw, "JSON_CRLF", "CRLF rejected (LF-only UTF-8 required)")
         try:
-            return json.loads(raw.decode("utf-8"), parse_constant=_reject_nonfinite_json)
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SiliVerticalError("JSON_UTF8", str(exc)) from exc
+        try:
+            return json.loads(
+                text,
+                object_pairs_hook=_reject_dup_keys,
+                parse_constant=_reject_nonfinite_json,
+                parse_int=_parse_int_bounded,
+                parse_float=_parse_float_finite,
+            )
         except SiliVerticalError:
             raise
-        except Exception as exc:
-            raise SiliVerticalError("JSON_INVALID", f"invalid JSON payload: {exc}") from exc
+        except (ValueError, TypeError) as exc:
+            raise SiliVerticalError("JSON_PARSE", str(exc)) from exc
 
     def _iris_fmix32_sa(h: int) -> int:
         h &= 0xFFFFFFFF
@@ -456,6 +490,53 @@ except ImportError:
             dec.extend(((x[i] - 16.0 * q[i]) - E8_SHIFT[i]) * sc for i in range(8))
         return _fwht64_sa(dec) if apply_h64 else dec
 
+    def pack_mxfp8_g32_py(vals: Sequence[float]) -> bytes:
+        require(len(vals) > 0 and (len(vals) % 32) == 0, "MXFP8_LEN", "MXFP8_G32 requires positive multiple of 32")
+        v_chk = [require_finite_float(v, "MXFP8_NAN_INPUT", "vals") for v in vals]
+        out = bytearray()
+        for g in range(len(v_chk) // 32):
+            blk = v_chk[g * 32 : (g + 1) * 32]
+            amax = max(abs(v) for v in blk)
+            if amax == 0.0:
+                exp_e, sc = 127, 1.0
+            else:
+                raw_e = int(math.ceil(math.log2(max(amax / 448.0, 2.0 ** -126))))
+                exp_e = max(0, min(254, raw_e + 127))
+                sc = math.ldexp(1.0, exp_e - 127)
+            out.append(exp_e)
+            inv = 1.0 / sc
+            for v in blk:
+                scaled = max(-448.0, min(448.0, v * inv))
+                sign = 0x80 if scaled < 0.0 else 0x00
+                a = abs(scaled)
+                if a == 0.0:
+                    out.append(0x00)
+                elif a < 2.0 ** -6:
+                    mant = min(7, int(round(a / (2.0 ** -9))))
+                    out.append((sign | mant) if mant > 0 else 0x00)
+                else:
+                    e = max(1, min(15, int(math.floor(math.log2(a))) + 7))
+                    mant = int(round((a / (2.0 ** (e - 7)) - 1.0) * 8.0))
+                    if mant >= 8:
+                        mant, e = 0, e + 1
+                    if e >= 15 and mant >= 7:
+                        e, mant = 15, 6
+                    out.append(sign | (e << 3) | mant)
+        return bytes(out)
+
+    def unpack_mxfp8_g32_py(buf: bytes | memoryview) -> list[float]:
+        require((len(buf) % 33) == 0, "MXFP8_LEN", "MXFP8_G32 bytes must be multiple of 33")
+        out: list[float] = []
+        for off in range(0, len(buf), 33):
+            exp_e = buf[off]
+            require(exp_e != 255, "MXFP8_NAN_SCALE", "UE8M0 NaN exponent in MXFP8_G32")
+            sc = math.ldexp(1.0, exp_e - 127)
+            for j in range(32):
+                b = buf[off + 1 + j]
+                require((b & 0x7F) != 0x7F, "FP8_NAN_VALUE", "FP8 NaN value in MXFP8_G32")
+                out.append(FP8_E4M3FN_LUT[b] * sc)
+        return out
+
     def parse_slqw_header_py(hdr_bytes: bytes) -> dict[str, Any]:
         require(len(hdr_bytes) == SLQW_HEADER_BYTES, "SLQW_HDR_LEN", "expected 256 bytes")
         magic, version, hdr_sz = struct.unpack_from("<3I", hdr_bytes, 0)
@@ -469,18 +550,26 @@ except ImportError:
         else:
             vals = _SLQW5_HDR_STRUCT.unpack(hdr_bytes)
             require(1 <= vals[3] <= 3, "SLQW_BAD_SKU", f"bad sku_id {vals[3]}")
+            num_layers = int(vals[5])
             fid, am, ssm, act = int(vals[30]), int(vals[31]), int(vals[32]), int(vals[33])
+            n_global, n_ssm, swa_win, g_hd = int(vals[34]), int(vals[35]), int(vals[36]), int(vals[37])
             require(1 <= fid <= max(FAMILY_IDS.values()), "SLQW5_BAD_FAMILY", f"bad family_id {fid}")
             require((am & ~ATTN_MASK_VALID) == 0, "SLQW5_BAD_ATTN_MASK", f"bad attn_mask 0x{am:x}")
             require(0 <= ssm <= 2 and 1 <= act <= 4 and vals[38] == b"\x00" * 60, "SLQW5_BAD_HEADER", "invalid v5 fields")
+            require(
+                n_global + n_ssm <= num_layers,
+                "SLQW5_BAD_HEADER",
+                f"n_global ({n_global}) + n_ssm ({n_ssm}) exceeds num_layers ({num_layers})",
+            )
             if fid == FAMILY_IDS["eka1_mla_latent_moe"] or (am & ATTN_MASK_MLA) != 0:
                 req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
                 require((am & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{am:x} must set 0x25")
-                require(int(vals[37]) > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {int(vals[37])}")
+                require(g_hd > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {g_hd}")
+                require(n_global > 0, "SLQW5_BAD_HEADER", f"MLA archive n_global_attn_layers must be > 0, got {n_global}")
             v5_ext = {
                 "family_id": fid, "attn_mask": am, "ssm_kind": ssm, "ffn_act": act,
-                "n_global_attn_layers": int(vals[34]), "n_ssm_layers": int(vals[35]),
-                "swa_window": int(vals[36]), "global_head_dim": int(vals[37]),
+                "n_global_attn_layers": n_global, "n_ssm_layers": n_ssm,
+                "swa_window": swa_win, "global_head_dim": g_hd,
             }
         return {
             "magic": int(vals[0]), "version": int(vals[1]), "header_bytes": int(vals[2]),
@@ -513,7 +602,14 @@ except ImportError:
             req_mla = ATTN_MASK_GLOBAL | ATTN_MASK_K_EQ_V | ATTN_MASK_MLA
             require((attn_mask & req_mla) == req_mla, "SLQW5_BAD_ATTN_MASK", f"MLA archive attn_mask 0x{attn_mask:x} must set 0x25")
             require(global_head_dim > 0, "SLQW5_BAD_HEADER", f"MLA archive global_head_dim must be > 0, got {global_head_dim}")
+            require(n_global_attn_layers > 0, "SLQW5_BAD_HEADER", f"MLA archive n_global_attn_layers must be > 0, got {n_global_attn_layers}")
         a = dict(arch or {})
+        num_layers_a = require_exact_int(a.get("num_layers", 0), "SLQW5_BAD_HEADER", "arch.num_layers")
+        require(
+            n_global_attn_layers >= 0 and n_ssm_layers >= 0 and n_global_attn_layers + n_ssm_layers <= num_layers_a,
+            "SLQW5_BAD_HEADER",
+            f"n_global ({n_global_attn_layers}) + n_ssm ({n_ssm_layers}) exceeds num_layers ({num_layers_a})",
+        )
         sku_name = {1: "B1", 2: "B2", 3: "B2-Max"}.get(sku_id, "B2")
         manifest_obj: dict[str, Any] = {
             "schema": "sili_vertical_universal.v5", "sku": sku_name, "sku_id": sku_id,
@@ -1082,7 +1178,7 @@ def compute_exact_budget(spec: ModelFamilySpec, *, ctx_tokens: int | None = None
         if (label == "mlp" and spec.params_dense_mlp == 0) or (label == "moe" and spec.params_moe_routed == 0):
             continue
         require(
-            (spec.linear_gcd % align) == 0 or (align == 128 and (spec.linear_gcd % 64) == 0 and codec == "D4_4D4STAR_H64"),
+            (spec.linear_gcd % align) == 0,
             "BAD_ALIGNMENT_H64",
             f"{spec.slug}: {label} codec {codec} requires alignment {align}, gcd={spec.linear_gcd}",
         )
@@ -1464,14 +1560,21 @@ def _normalize_token_id(val: Any, default: int, field_name: str) -> int:
     if val is None:
         return default
     if type(val) is int:
-        require(val >= 0, "BAD_CONFIG", f"{field_name} must be non-negative int, got {val}")
+        require(0 <= val <= 0xFFFFFFFF, "BAD_CONFIG", f"{field_name} must be u32 int, got {val}")
         return val
     if isinstance(val, list):
         require(len(val) > 0, "BAD_CONFIG", f"{field_name} list cannot be empty")
         first = val[0]
-        require(type(first) is int and first >= 0, "BAD_CONFIG", f"{field_name}[0] must be non-negative int, got {first!r}")
+        require(type(first) is int and 0 <= first <= 0xFFFFFFFF, "BAD_CONFIG", f"{field_name}[0] must be u32 int, got {first!r}")
         return first
     raise SiliVerticalError("BAD_CONFIG", f"{field_name} must be int or list[int], got {type(val).__name__}")
+
+
+def _require_u32_cfg_int(val: Any, field_name: str, *, positive: bool = False) -> int:
+    iv = require_exact_int(val, "BAD_CONFIG", field_name)
+    lo = 1 if positive else 0
+    require(lo <= iv <= 0xFFFFFFFF, "BAD_CONFIG", f"{field_name} must be in [{lo}, 2^32-1], got {iv}")
+    return iv
 
 
 def extract_config_arch_fields(cfg_obj: Mapping[str, Any], spec: ModelFamilySpec) -> dict[str, Any]:
@@ -1486,11 +1589,19 @@ def extract_config_arch_fields(cfg_obj: Mapping[str, Any], spec: ModelFamilySpec
 
     bos_id = _normalize_token_id(_pick("bos_token_id"), 2, "bos_token_id")
     eos_id = _normalize_token_id(_pick("eos_token_id"), 1, "eos_token_id")
-    num_layers = int(_pick("num_hidden_layers", spec.num_layers))
-    hidden_size = int(_pick("hidden_size", spec.hidden_size))
-    vocab_size = int(_pick("vocab_size", spec.vocab_size))
-    num_experts = int(_pick("num_experts", _pick("num_local_experts", _pick("n_routed_experts", spec.num_experts))))
-    top_k = int(_pick("num_experts_per_tok", _pick("top_k_experts", _pick("experts_per_token", spec.top_k))))
+    num_layers = _require_u32_cfg_int(_pick("num_hidden_layers", spec.num_layers), "num_hidden_layers", positive=True)
+    hidden_size = _require_u32_cfg_int(_pick("hidden_size", spec.hidden_size), "hidden_size", positive=True)
+    vocab_size = _require_u32_cfg_int(_pick("vocab_size", spec.vocab_size), "vocab_size", positive=True)
+    num_experts = _require_u32_cfg_int(
+        _pick("num_experts", _pick("num_local_experts", _pick("n_routed_experts", spec.num_experts))),
+        "num_experts",
+    )
+    top_k = _require_u32_cfg_int(
+        _pick("num_experts_per_tok", _pick("top_k_experts", _pick("experts_per_token", spec.top_k))),
+        "num_experts_per_tok",
+    )
+    if num_experts > 0:
+        require(top_k <= num_experts, "BAD_CONFIG", f"top_k ({top_k}) exceeds num_experts ({num_experts})")
     moe_raw = _pick("moe_intermediate_size", _pick("expert_intermediate_size"))
     if moe_raw is None and (spec.is_moe or num_experts > 0):
         # Prefer explicit spec.moe_intermediate_size on hybrid MoE configs lacking moe_intermediate_size
@@ -1499,7 +1610,11 @@ def extract_config_arch_fields(cfg_obj: Mapping[str, Any], spec: ModelFamilySpec
             moe_raw = spec.moe_intermediate_size
         else:
             moe_raw = _pick("intermediate_size", 0)
-    moe_inter = int(moe_raw) if moe_raw is not None else (spec.moe_intermediate_size if spec.is_moe else 0)
+    moe_inter = (
+        _require_u32_cfg_int(moe_raw, "moe_intermediate_size")
+        if moe_raw is not None
+        else (spec.moe_intermediate_size if spec.is_moe else 0)
+    )
     return {
         "num_layers": num_layers,
         "hidden_size": hidden_size,
@@ -2201,6 +2316,13 @@ class CrossShardScaleResolver:
                 "UNCONSUMED_WEIGHT_SCALE",
                 f"cross-shard weight scale companion {sample!r} was never consumed by {self.deferred_cross_shard_aux[sample]!r}",
             )
+        unconsumed_prefetched = sorted(self.prefetched_raw.keys())
+        if unconsumed_prefetched:
+            sample = unconsumed_prefetched[0]
+            raise SiliVerticalError(
+                "UNCONSUMED_WEIGHT_SCALE",
+                f"prefetched weight scale companion {sample!r} remained unconsumed in cache",
+            )
 
 
 def _expand_fp8_blockwise_scale_stdlib(
@@ -2271,6 +2393,7 @@ def _iter_safetensors_streaming(
     weight_map: Mapping[str, str] | None = None,
     only_emit_names: set[str] | None = None,
     row_slices_by_name: Mapping[str, Sequence[tuple[int, int]]] | None = None,
+    observed_dtypes: dict[str, str] | None = None,
 ) -> Iterator[tuple[str, tuple[int, ...], str, Any]]:
     """Stream tensors shard-by-shard from a safetensors file (up to 64 GiB) with bounded RAM.
 
@@ -2305,6 +2428,10 @@ def _iter_safetensors_streaming(
     all_keys = sorted(k for k in hdr.keys() if k != "__metadata__")
     target_set = set(allowed_names) if allowed_names is not None else set(all_keys)
     keys_in_shard = [k for k in all_keys if k in target_set]
+    if observed_dtypes is not None:
+        for k_obs in keys_in_shard:
+            if isinstance(hdr.get(k_obs), Mapping) and "dtype" in hdr[k_obs]:
+                observed_dtypes[k_obs] = str(hdr[k_obs]["dtype"])
     key_set = set(all_keys)
     global_key_set = set(eff_resolver.weight_map.keys()) | key_set if eff_resolver is not None else key_set
 
@@ -3114,49 +3241,30 @@ def _select_codec_for_tensor(name: str, shape: tuple[int, ...], spec: ModelFamil
     return "D4_SHIFT256_H64" if (k_dim % 64) == 0 else "FP32_RAW"
 
 
-def _pack_mxfp8_g32_py(vals: Sequence[float]) -> bytes:
-    require(len(vals) % 32 == 0, "MXFP8_LEN", "length must be multiple of 32")
-    v_chk = [require_finite_float(v, "MXFP8_NAN_INPUT", "vals") for v in vals]
-    out = bytearray()
-    for g in range(len(v_chk) // 32):
-        blk = v_chk[g * 32 : (g + 1) * 32]
-        amax = max(abs(v) for v in blk)
-        if amax == 0.0:
-            exp_e = 127
-            sc = 1.0
-        else:
-            raw_e = int(math.ceil(math.log2(max(amax / 448.0, 2.0 ** -126))))
-            exp_e = max(0, min(254, raw_e + 127))
-            sc = math.ldexp(1.0, exp_e - 127)
-        out.append(exp_e)
-        inv = 1.0 / sc
-        for v in blk:
-            scaled = max(-448.0, min(448.0, v * inv))
-            sign = 0x80 if scaled < 0.0 else 0x00
-            a = abs(scaled)
-            if a == 0.0:
-                out.append(0x00)  # canonical +0.0 matching vectorized Torch
-                continue
-            if a < 2.0 ** -6:
-                mant = min(7, int(round(a / (2.0 ** -9))))
-                out.append((sign | mant) if mant > 0 else 0x00)
-            else:
-                e = max(1, min(15, int(math.floor(math.log2(a))) + 7))
-                mant = int(round((a / (2.0 ** (e - 7)) - 1.0) * 8.0))
-                if mant >= 8:
-                    mant = 0
-                    e += 1
-                if e >= 15 and mant >= 7:
-                    e, mant = 15, 6
-                out.append(sign | (e << 3) | mant)
-    return bytes(out)
+def _select_placement_for_tensor(name: str, spec: ModelFamilySpec) -> str:
+    """Return canonical tensor residency placement ('GPU' or 'CPU') matching budget model."""
+    low = name.lower()
+    if spec.params_embed_cpu > 0 and (
+        "embed_tokens" in low or "word_embeddings" in low or low.endswith(".embed.weight")
+    ):
+        return "CPU"
+    if spec.params_ple_cpu > 0 and ("ple_embedding" in low or "ngram_embedding" in low):
+        return "CPU"
+    if spec.is_moe and spec.num_experts > 0 and spec.vram_hot_experts < spec.num_experts:
+        m_exp = re.search(r"(?:\.experts\.|\.expert_)(\d+)(?:\.|$)", low)
+        if m_exp is not None and int(m_exp.group(1)) >= spec.vram_hot_experts:
+            return "CPU"
+    return "GPU"
+
+
+_pack_mxfp8_g32_py = pack_mxfp8_g32_py
 
 
 def _quantize_tensor_bytes(vals: Sequence[float], codec_name: str) -> tuple[int, bytes]:
     if codec_name == "FP32_RAW":
         return CODEC_FP32_RAW, struct.pack(f"<{len(vals)}f", *vals)
     if codec_name == "MXFP8_G32":
-        return CODEC_MXFP8_G32, _pack_mxfp8_g32_py(vals)
+        return CODEC_MXFP8_G32, pack_mxfp8_g32_py(vals)
     if codec_name == "D4_SHIFT256_H64":
         chunks = [pack_d4_shift256_h64_py(vals[i : i + 64]) for i in range(0, len(vals), 64)]
         return CODEC_D4_SHIFT256_H64, b"".join(chunks)
@@ -3850,13 +3958,7 @@ def _dequant_slqw_entry_from_fd(
         elif cid == CODEC_INT64_RAW:
             vals.extend(float(v) for v in struct.unpack(f"<{ng}q", buf))
         elif cid == CODEC_MXFP8_G32:
-            for g in range(ng):
-                gp = buf[g * 33 : (g + 1) * 33]
-                require(gp[0] != 255, "MXFP8_NAN_SCALE", str(entry["name"]))
-                sc = math.ldexp(1.0, gp[0] - 127)
-                for j in range(32):
-                    require((gp[1 + j] & 0x7F) != 0x7F, "FP8_NAN_SCALE", str(entry["name"]))
-                    vals.append(FP8_E4M3FN_LUT[gp[1 + j]] * sc)
+            vals.extend(unpack_mxfp8_g32_py(buf))
         elif cid == CODEC_D4_SHIFT256_H64:
             for g in range(ng):
                 vals.extend(unpack_d4_shift256_h64_py(buf[g * 17 : (g + 1) * 17]))
@@ -4218,6 +4320,8 @@ def run_live_pack(
         payload_sha = hashlib.sha256()
         payload_written = 0
         tensors_meta: list[dict[str, Any]] = []
+        codec_hist: dict[str, int] = {}
+        observed_dtypes: dict[str, str] = {}
         stripped_tensors = 0
         total_params_packed = 0
         quant_backend = "stdlib"
@@ -4258,6 +4362,7 @@ def run_live_pack(
                         allowed_names=allowed_names,
                         prefer_torch=prefer_torch,
                         cross_shard_resolver=cross_resolver,
+                        observed_dtypes=observed_dtypes,
                     ):
                         if kind == "stripped":
                             stripped_tensors += 1
@@ -4266,6 +4371,7 @@ def run_live_pack(
                         seen_names.add(t_name)
                         is_i64 = kind in ("torch_i64", "py_i64")
                         codec_name = _select_codec_for_tensor(t_name, shape, spec, is_int64=is_i64)
+                        placement = _select_placement_for_tensor(t_name, spec)
                         if kind in ("torch_f32", "torch_i64"):
                             quant_backend = "torch_cuda" if (device == "cuda" or (device is None and "torch" in sys.modules and sys.modules["torch"].cuda.is_available())) else "torch_cpu"
                             cid, qbytes = pack_tensor_vectorized_torch(data, codec_name, device=device)
@@ -4281,13 +4387,24 @@ def run_live_pack(
                         pad_len = (-payload_written) % 64
                         if pad_len:
                             _append_payload(b"\x00" * pad_len)
-                        tensors_meta.append({
+                        raw_dt = observed_dtypes.get(t_name)
+                        if raw_dt is None and ".expert_" in t_name:
+                            raw_dt = observed_dtypes.get(t_name.rsplit(".expert_", 1)[0])
+                        if raw_dt is None:
+                            raw_dt = observed_dtypes.get(f"{t_name}_blocks")
+                        t_entry: dict[str, Any] = {
                             "name": t_name,
                             "offset": off,
                             "nbytes": len(qbytes),
+                            "codec": codec_name,
                             "codec_id": cid,
+                            "placement": placement,
                             "shape": list(shape),
-                        })
+                        }
+                        if raw_dt is not None:
+                            t_entry["upstream_dtype"] = raw_dt
+                        tensors_meta.append(t_entry)
+                        codec_hist[codec_name] = codec_hist.get(codec_name, 0) + 1
                         total_params_packed += n_el
                         del data, qbytes
                 finally:
@@ -4324,6 +4441,7 @@ def run_live_pack(
             "base_model_sha": spec.pinned_sha,
             "license": spec.license,
             "license_name": spec.license_name,
+            "codec_histogram": dict(sorted(codec_hist.items())),
         }
         if spec.family_id == FAMILY_IDS["eka1_mla_latent_moe"]:
             raw_ri = cfg_obj.get("rotary_interleaved", False)
@@ -4334,10 +4452,44 @@ def run_live_pack(
             q_lora_rank = require_exact_int(cfg_obj.get("q_lora_rank", 512), "BAD_CONFIG", "q_lora_rank")
             v_hd = require_exact_int(cfg_obj.get("v_head_dim", 128), "BAD_CONFIG", "v_head_dim")
             mla_g_hd = kv_lora_rank + qk_rope_hd
-            require(kv_lora_rank > 0 and qk_rope_hd > 0 and mla_g_hd > 0, "BAD_CONFIG", "invalid MLA dims")
+            require(
+                kv_lora_rank > 0 and qk_rope_hd > 0 and qk_nope_hd > 0 and q_lora_rank > 0 and v_hd > 0 and mla_g_hd > 0,
+                "BAD_CONFIG",
+                "invalid MLA dims",
+            )
+            rope_theta = require_finite_float(cfg_obj.get("rope_theta", 10000.0), "BAD_CONFIG", "rope_theta")
+            require(rope_theta > 0.0, "BAD_CONFIG", f"rope_theta must be > 0, got {rope_theta}")
+            raw_rs = cfg_obj.get("rope_scaling")
+            require(raw_rs is None or isinstance(raw_rs, dict), "BAD_CONFIG", "rope_scaling must be object or null")
+            rope_scaling_obj = dict(raw_rs) if isinstance(raw_rs, dict) else {}
+
+            raw_pat = cfg_obj.get("hybrid_override_pattern")
+            if raw_pat is None:
+                if int(arch_meta["num_layers"]) == 52:
+                    raw_pat = "MEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEM*EMEMEMEM*EMEMEMEME"
+                else:
+                    raise SiliVerticalError(
+                        "BAD_CONFIG",
+                        "hybrid_override_pattern required for non-52-layer EKA-1 config",
+                    )
+            require(
+                type(raw_pat) is str
+                and len(raw_pat) == int(arch_meta["num_layers"])
+                and all(ch in ("M", "E", "*") for ch in raw_pat),
+                "BAD_CONFIG",
+                f"invalid EKA-1 hybrid_override_pattern for num_layers={arch_meta['num_layers']}",
+            )
+            mla_layer_indices = [i for i, ch in enumerate(raw_pat) if ch == "*"]
+            moe_layer_indices = [i for i, ch in enumerate(raw_pat) if ch == "E"]
+            mamba_layer_indices = [i for i, ch in enumerate(raw_pat) if ch == "M"]
+            require(len(mla_layer_indices) > 0, "BAD_CONFIG", "EKA-1 hybrid_override_pattern must contain >= 1 MLA '*' layer")
+
             v5_fields = dict(v5_fields)
+            v5_fields["n_global_attn_layers"] = len(mla_layer_indices)
+            v5_fields["n_ssm_layers"] = len(mamba_layer_indices)
             v5_fields["global_head_dim"] = mla_g_hd
             extra_manifest["mla_ext"] = {
+                "layer_indices": mla_layer_indices,
                 "q_lora_rank": q_lora_rank,
                 "kv_lora_rank": kv_lora_rank,
                 "qk_nope_head_dim": qk_nope_hd,
@@ -4346,55 +4498,118 @@ def run_live_pack(
                 "v_head_dim": v_hd,
                 "global_kv_heads": 1,
                 "global_head_dim": mla_g_hd,
+                "compressed_kv_elems_per_tok_per_layer": mla_g_hd,
                 "global_k_eq_v": True,
                 "rotary_interleaved": rotary_interleaved,
-                "rope_theta": float(cfg_obj.get("rope_theta", 10000.0)),
-                "rope_scaling": cfg_obj.get("rope_scaling") if isinstance(cfg_obj.get("rope_scaling"), dict) else {},
+                "rope_theta": rope_theta,
+                "rope_scaling": rope_scaling_obj,
                 "recommended_64k_kv_mode": "nvfp4",
             }
             n_sh_exp = require_exact_int(cfg_obj.get("n_shared_experts", 2), "BAD_CONFIG", "n_shared_experts")
+            moe_lat = require_exact_int(cfg_obj.get("moe_latent_size", 1344), "BAD_CONFIG", "moe_latent_size")
             moe_inter_val = int(arch_meta["moe_intermediate_size"])
             sh_inter_default = n_sh_exp * moe_inter_val if moe_inter_val > 0 else 3712
+            sh_inter_val = require_exact_int(
+                cfg_obj.get("moe_shared_expert_intermediate_size", sh_inter_default),
+                "BAD_CONFIG",
+                "shared_intermediate_size",
+            )
+            require(
+                n_sh_exp >= 0 and moe_lat > 0 and sh_inter_val >= 0,
+                "BAD_CONFIG",
+                "invalid LatentMoE dims",
+            )
+            router_w_dtypes = sorted({
+                dt for tn, dt in observed_dtypes.items()
+                if tn.lower().endswith(".mlp.router.weight") or tn.lower().endswith(".mlp.gate.weight")
+            })
+            router_b_dtypes = sorted({
+                dt for tn, dt in observed_dtypes.items()
+                if tn.lower().endswith(".mlp.router.e_score_correction_bias")
+                or tn.lower().endswith(".mlp.gate.e_score_correction_bias")
+            })
+            if len(router_w_dtypes) == 1:
+                rw_dt_obs = router_w_dtypes[0]
+                if rw_dt_obs == "BF16":
+                    rw_promo = "BF16_to_FP32_RAW_lossless_upcast"
+                elif rw_dt_obs == "F32":
+                    rw_promo = "F32_to_FP32_RAW_exact_copy"
+                else:
+                    rw_promo = f"{rw_dt_obs}_to_FP32_RAW"
+            elif len(router_w_dtypes) > 1:
+                rw_dt_obs = "|".join(router_w_dtypes)
+                rw_promo = f"{rw_dt_obs}_to_FP32_RAW"
+            else:
+                rw_dt_obs = "NOT_OBSERVED"
+                rw_promo = "NOT_OBSERVED"
+            rb_dt_obs = (
+                router_b_dtypes[0]
+                if len(router_b_dtypes) == 1
+                else ("|".join(router_b_dtypes) if router_b_dtypes else "NOT_OBSERVED")
+            )
             extra_manifest["latent_moe_ext"] = {
+                "layer_indices": moe_layer_indices,
                 "hidden_size": int(arch_meta["hidden_size"]),
-                "moe_latent_size": require_exact_int(cfg_obj.get("moe_latent_size", 1344), "BAD_CONFIG", "moe_latent_size"),
+                "moe_latent_size": moe_lat,
                 "n_routed_experts": int(arch_meta["num_experts"]),
                 "num_experts_per_tok": int(arch_meta["top_k"]),
                 "n_shared_experts": n_sh_exp,
                 "moe_intermediate_size": moe_inter_val,
-                "shared_intermediate_size": require_exact_int(
-                    cfg_obj.get("moe_shared_expert_intermediate_size", sh_inter_default),
-                    "BAD_CONFIG",
-                    "shared_intermediate_size",
-                ),
-                "router_weight_upstream_dtype": "BF16",
+                "shared_intermediate_size": sh_inter_val,
+                "router_weight_upstream_dtype": rw_dt_obs,
                 "router_weight_codec": "FP32_RAW",
-                "router_weight_promotion": "BF16_to_FP32_RAW_lossless_upcast",
-                "router_bias_upstream_dtype": "F32",
+                "router_weight_promotion": rw_promo,
+                "router_bias_upstream_dtype": rb_dt_obs,
                 "router_bias_codec": "FP32_RAW",
                 "upstream_config_has_moe_router_dtype": "moe_router_dtype" in cfg_obj,
             }
+            m_nh = require_exact_int(cfg_obj.get("mamba_num_heads", 64), "BAD_CONFIG", "mamba_num_heads")
+            m_hd = require_exact_int(cfg_obj.get("mamba_head_dim", 64), "BAD_CONFIG", "mamba_head_dim")
+            m_sd = require_exact_int(
+                cfg_obj.get("mamba_state_dim", cfg_obj.get("ssm_state_size", 128)),
+                "BAD_CONFIG",
+                "mamba_state_dim",
+            )
+            m_ng = require_exact_int(
+                cfg_obj.get("mamba_num_groups", cfg_obj.get("n_groups", 8)),
+                "BAD_CONFIG",
+                "mamba_num_groups",
+            )
+            m_dc = require_exact_int(
+                cfg_obj.get("mamba_d_conv", cfg_obj.get("conv_kernel", 4)),
+                "BAD_CONFIG",
+                "mamba_d_conv",
+            )
+            require(
+                m_nh > 0 and m_hd > 0 and m_sd > 0 and m_ng > 0 and m_dc > 0,
+                "BAD_CONFIG",
+                "invalid Mamba-2 dims",
+            )
             extra_manifest["mamba2_ext"] = {
+                "layer_indices": mamba_layer_indices,
                 "split_in_proj_layout": ["z", "x", "B", "C", "dt"],
-                "mamba_num_heads": require_exact_int(cfg_obj.get("mamba_num_heads", 64), "BAD_CONFIG", "mamba_num_heads"),
-                "mamba_head_dim": require_exact_int(cfg_obj.get("mamba_head_dim", 64), "BAD_CONFIG", "mamba_head_dim"),
-                "mamba_state_dim": require_exact_int(
-                    cfg_obj.get("mamba_state_dim", cfg_obj.get("ssm_state_size", 128)),
-                    "BAD_CONFIG",
-                    "mamba_state_dim",
-                ),
-                "mamba_num_groups": require_exact_int(
-                    cfg_obj.get("mamba_num_groups", cfg_obj.get("n_groups", 8)),
-                    "BAD_CONFIG",
-                    "mamba_num_groups",
-                ),
-                "mamba_d_conv": require_exact_int(
-                    cfg_obj.get("mamba_d_conv", cfg_obj.get("conv_kernel", 4)),
-                    "BAD_CONFIG",
-                    "mamba_d_conv",
+                "mamba_num_heads": m_nh,
+                "mamba_head_dim": m_hd,
+                "mamba_state_dim": m_sd,
+                "mamba_num_groups": m_ng,
+                "mamba_d_conv": m_dc,
+            }
+            sv_family_max = max(FAMILY_IDS.values())
+            extra_manifest["header_contract"] = {
+                "sv_family_max": sv_family_max,
+                "sv_attn_mask_valid": ATTN_MASK_VALID,
+                "sv_attn_mask_valid_hex": f"0x{ATTN_MASK_VALID:02x}",
+                "legacy_sv_family_max": 9,
+                "legacy_sv_attn_mask_valid": 0x1F,
+                "legacy_sv_attn_mask_valid_hex": "0x1f",
+                "eka1_family_id": FAMILY_IDS["eka1_mla_latent_moe"],
+                "eka1_attn_mask": int(v5_fields["attn_mask"]),
+                "eka1_attn_mask_hex": f"0x{int(v5_fields['attn_mask']):02x}",
+                "header_abi_synced": (
+                    sv_family_max >= FAMILY_IDS["eka1_mla_latent_moe"]
+                    and (int(v5_fields["attn_mask"]) & ~ATTN_MASK_VALID) == 0
                 ),
             }
-            extra_manifest["header_contract"] = dict(v5_fields)
         write_res = write_slqw5_from_payload_file_py(
             archive_path,
             payload_tmp_path,

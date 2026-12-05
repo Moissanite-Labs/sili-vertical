@@ -45,6 +45,7 @@ from sili_vertical.v5_hf_packer import (  # noqa: E402
     _select_codec_for_tensor,
     build_v5_routing_fields,
     compute_exact_budget,
+    run_live_pack,
 )
 
 
@@ -400,10 +401,11 @@ def _independent_mla_reference(
 
     def _rot(vec: Sequence[float], c_row: Sequence[float], s_row: Sequence[float]) -> list[float]:
         if rotary_interleaved:
-            return (
-                [vec[2 * i] * c_row[i] - vec[2 * i + 1] * s_row[i] for i in range(half_r)]
-                + [vec[2 * i + 1] * c_row[i] + vec[2 * i] * s_row[i] for i in range(half_r)]
-            )
+            out_r = [0.0] * (2 * half_r)
+            for i in range(half_r):
+                out_r[2 * i] = vec[2 * i] * c_row[i] - vec[2 * i + 1] * s_row[i]
+                out_r[2 * i + 1] = vec[2 * i + 1] * c_row[i] + vec[2 * i] * s_row[i]
+            return out_r
         return (
             [vec[i] * c_row[i] - vec[half_r + i] * s_row[i] for i in range(half_r)]
             + [vec[half_r + i] * c_row[i] + vec[i] * s_row[i] for i in range(half_r)]
@@ -584,11 +586,100 @@ def run_suite3_synthetic_slqw5_roundtrip(*, verify_c11: bool = False) -> dict[st
                     and rd["v5_ext"]["attn_mask"] == 0x25
                     and rd["v5_ext"]["global_head_dim"] == cfg.mla_kv_latent_elems
                     and rd["mla_ext"]["global_kv_heads"] == 1
+                    and rd["mla_ext"]["compressed_kv_elems_per_tok_per_layer"] == cfg.mla_kv_latent_elems
                     and rd["tensor_count"] == len(packed_items),
                     "ERR_C11_LOADER",
                     f"C11 Slqw5ArchiveLoader mismatch: {rd}",
                 )
             c11_native_verified = True
+
+        # End-to-end: pack a mock EKA-1 checkpoint via v5_hf_packer.run_live_pack -> read_and_verify_slqw5 (+ C11 loader)
+        packer_src = td_path / "packer_eka1_src"
+        packer_src.mkdir()
+        packer_out = td_path / "packer_eka1_out"
+        packer_cfg = {
+            "architectures": ["EkaV1ForCausalLM"],
+            "model_type": "eka_v1",
+            "num_hidden_layers": 52,
+            "hidden_size": 128,
+            "vocab_size": 64,
+            "n_routed_experts": 4,
+            "num_experts_per_tok": 2,
+            "n_shared_experts": 2,
+            "moe_latent_size": 64,
+            "moe_intermediate_size": 64,
+            "q_lora_rank": 64,
+            "kv_lora_rank": 256,
+            "qk_nope_head_dim": 128,
+            "qk_rope_head_dim": 64,
+            "v_head_dim": 128,
+            "rotary_interleaved": False,
+            "rope_theta": 10000.0,
+            "mamba_num_heads": 64,
+            "mamba_head_dim": 64,
+            "mamba_state_dim": 128,
+            "mamba_num_groups": 8,
+            "mamba_d_conv": 4,
+            "bos_token_id": 1,
+            "eos_token_id": 2,
+        }
+        AD.safe_atomic_write_bytes(packer_src / "config.json", AD.canonical_json_bytes(packer_cfg) + b"\n")
+        mock_tok = {
+            "version": "1.0",
+            "added_tokens": [{"id": 0, "content": "<unk>", "special": True}],
+            "model": {"type": "WordLevel", "vocab": {"<unk>": 0, "a": 1, "b": 2}, "unk_token": "<unk>"},
+        }
+        AD.safe_atomic_write_bytes(packer_src / "tokenizer.json", AD.canonical_json_bytes(mock_tok) + b"\n")
+        rw_bf16 = b"".join(struct.pack("<f", v)[2:4] for v in _rand_vec(rng, 4 * 128, 0.15))
+        _write_safetensors_raw(
+            packer_src / "model.safetensors",
+            {
+                "model.embedding.word_embeddings.weight": ("F32", (64, 128), _f32_bytes(_rand_vec(rng, 64 * 128, 0.12))),
+                "output_layer.weight": ("F32", (64, 128), _f32_bytes(_rand_vec(rng, 64 * 128, 0.10))),
+                "model.decoder.layers.1.mlp.router.weight": ("BF16", (4, 128), rw_bf16),
+                "model.decoder.layers.1.mlp.router.e_score_correction_bias": ("F32", (4,), _f32_bytes([0.01, -0.02, 0.03, -0.01])),
+                "model.decoder.layers.1.mlp.experts.0.linear_fc2.weight": ("F32", (64, 64), _f32_bytes(_rand_vec(rng, 64 * 64, 0.11))),
+                "model.decoder.layers.5.self_attention.linear_kv_down_proj.weight": ("F32", (320, 128), _f32_bytes(_rand_vec(rng, 320 * 128, 0.10))),
+                "mtp.layers.0.eh_proj.weight": ("F32", (128, 256), _f32_bytes([0.01] * (128 * 256))),
+            },
+        )
+        lp_res = run_live_pack(
+            slug="silieka1_26b_v2",
+            model_dir=packer_src,
+            out_dir=packer_out,
+            namespace="example-org",
+            confirm_paid_run=True,
+            prefer_torch=False,
+            env={"HF_JOB_ID": "job-eka1-adapter-e2e"},
+        )
+        packer_slqw = packer_out / "silieka1_26b_v2.slqw"
+        packer_ver = AD.read_and_verify_slqw5(packer_slqw)
+        p_man = packer_ver["manifest"]
+        AD.require(
+            lp_res["stripped_tensors"] == 1
+            and lp_res["tensor_count"] == 6
+            and packer_ver["v5_ext"]["family_id"] == 10
+            and packer_ver["v5_ext"]["attn_mask"] == 0x25
+            and packer_ver["v5_ext"]["global_head_dim"] == 320
+            and p_man["mla_ext"]["compressed_kv_elems_per_tok_per_layer"] == 320
+            and p_man["codec_histogram"] == {"D4_SHIFT256_H64": 1, "E8_H64": 2, "FP32_RAW": 2, "MXFP8_G32": 1}
+            and p_man["header_contract"] == AD.HEADER_ABI_CONTRACT
+            and p_man["latent_moe_ext"]["router_weight_upstream_dtype"] == "BF16"
+            and p_man["latent_moe_ext"]["router_weight_promotion"] == "BF16_to_FP32_RAW_lossless_upcast",
+            "ERR_PACKER_E2E_CONTRACT",
+            f"packer->verifier mismatch: {p_man}",
+        )
+        if verify_c11:
+            with Slqw5ArchiveLoader(packer_slqw, engine=eng) as p_ldr:
+                prd = p_ldr.routing_descriptor()
+                AD.require(
+                    prd["v5_ext"]["family_id"] == 10
+                    and prd["mla_ext"]["compressed_kv_elems_per_tok_per_layer"] == 320
+                    and prd["header_contract"] == AD.HEADER_ABI_CONTRACT
+                    and prd["tensor_count"] == 6,
+                    "ERR_PACKER_E2E_C11",
+                    f"packer->C11 loader mismatch: {prd}",
+                )
 
         # Dequantize all tensors & verify Stage-2 SQNR Gate across every active codec & every tensor
         payload = read_res["payload"]
@@ -641,14 +732,20 @@ def run_suite3_synthetic_slqw5_roundtrip(*, verify_c11: bool = False) -> dict[st
 
         q_half = AD.apply_megatron_mla_rope(probe_q, cos_t[3], sin_t[3], rotary_interleaved=False)
         q_intlv = AD.apply_megatron_mla_rope(probe_q, cos_t[3], sin_t[3], rotary_interleaved=True)
+        # pos=0 MUST act as exact scalar identity (emb_scale * v) for BOTH half-split and interleaved modes
+        for r_mode0 in (False, True):
+            q0 = AD.apply_megatron_mla_rope(probe_q, cos_t[0], sin_t[0], rotary_interleaved=r_mode0)
+            exp0 = [v * cos_t[0][0] for v in probe_q]
+            id_err0 = max(abs(a - b) for a, b in zip(q0, exp0))
+            AD.require(id_err0 < 1e-12, "ERR_ROPE_POS0_IDENTITY", f"mode={r_mode0} pos=0 err={id_err0}")
         exp_half = (
             [probe_q[i] * cos_t[3][i] - probe_q[half_r + i] * sin_t[3][i] for i in range(half_r)]
             + [probe_q[half_r + i] * cos_t[3][i] + probe_q[i] * sin_t[3][i] for i in range(half_r)]
         )
-        exp_intlv = (
-            [probe_q[2 * i] * cos_t[3][i] - probe_q[2 * i + 1] * sin_t[3][i] for i in range(half_r)]
-            + [probe_q[2 * i + 1] * cos_t[3][i] + probe_q[2 * i] * sin_t[3][i] for i in range(half_r)]
-        )
+        exp_intlv = [0.0] * cfg.qk_rope_head_dim
+        for i in range(half_r):
+            exp_intlv[2 * i] = probe_q[2 * i] * cos_t[3][i] - probe_q[2 * i + 1] * sin_t[3][i]
+            exp_intlv[2 * i + 1] = probe_q[2 * i + 1] * cos_t[3][i] + probe_q[2 * i] * sin_t[3][i]
         rope_half_err = max(abs(a - b) for a, b in zip(q_half, exp_half))
         rope_intlv_err = max(abs(a - b) for a, b in zip(q_intlv, exp_intlv))
         rope_mode_diff = max(abs(a - b) for a, b in zip(q_half, q_intlv))
@@ -802,6 +899,8 @@ def run_suite3_synthetic_slqw5_roundtrip(*, verify_c11: bool = False) -> dict[st
             "archive_bytes": read_res["file_bytes"],
             "streaming_verify_bit_exact": True,
             "c11_native_loader_verified": c11_native_verified,
+            "packer_to_verifier_e2e_verified": True,
+            "packer_e2e_archive_sha256": packer_ver["archive_sha256"],
             "backbone_tensors_packed": len(packed_items),
             "stripped_mtp_tensors": synth_inv["stripped_mtp_tensors"],
             "codec_histogram": read_res["manifest"]["codec_histogram"],
@@ -1432,6 +1531,87 @@ def run_suite5_negative_controls(
     controls["nc_22_codec_nan_inf_inputs_rejected"] = {
         "passed": ok22a and ok22b and ok22c and ok22d,
         "codes": [c22a, c22b, c22c, c22d],
+    }
+
+    # 23. MLA archive with n_global_attn_layers == 0 rejected fail-closed in adapter + codecs_ref
+    def _mla_nglob0_adapter() -> None:
+        with tempfile.TemporaryDirectory(prefix="eka1_ng0_") as td:
+            p = Path(td) / "ng0.slqw"
+            _write_crafted_slqw5(
+                p,
+                manifest_mutator=lambda m: m["v5_ext"].update({"n_global_attn_layers": 0}),
+                hdr_v5_override={"n_global_attn_layers": 0},
+            )
+            AD.read_and_verify_slqw5(p)
+
+    def _mla_nglob0_codecs_ref() -> None:
+        with tempfile.TemporaryDirectory(prefix="eka1_ng0r_") as td:
+            p = Path(td) / "ng0r.slqw"
+            _write_crafted_slqw5(
+                p,
+                manifest_mutator=lambda m: m["v5_ext"].update({"n_global_attn_layers": 0}),
+                hdr_v5_override={"n_global_attn_layers": 0},
+            )
+            parse_slqw_header_py(AD.safe_read_bytes(p)[:SLQW_HEADER_BYTES])
+
+    ok23a, c23a = _expect_error(_mla_nglob0_adapter, ("SLQW_BAD_MLA_CONTRACT",))
+    ok23b, c23b = _expect_error(_mla_nglob0_codecs_ref, ("SLQW5_BAD_HEADER",))
+    controls["nc_23_mla_n_global_zero_rejected"] = {"passed": ok23a and ok23b, "codes": [c23a, c23b]}
+
+    # 24. write_slqw5_eka1 enforces ent.dtype directly even if classify_tensor is bypassed
+    def _bad_write_dtype() -> None:
+        with tempfile.TemporaryDirectory(prefix="eka1_wdt_") as td:
+            p = Path(td) / "bad_wdt.slqw"
+            bad_ent = AD.TensorPlanEntry(
+                name="model.decoder.final_norm.weight",
+                role="norm",
+                category="norm_raw",
+                codec="FP32_RAW",
+                placement="GPU",
+                shape=(2688,),
+                dtype="I8",
+                num_params=2688,
+                packed_bytes=2688 * 4,
+                layer_idx=None,
+                expert_idx=None,
+            )
+            AD.write_slqw5_eka1(p, adapter, [(bad_ent, AD.pack_tensor_by_codec([1.0] * 2688, "FP32_RAW"))])
+
+    def _bad_write_rb_dtype() -> None:
+        with tempfile.TemporaryDirectory(prefix="eka1_wrb_") as td:
+            p = Path(td) / "bad_wrb.slqw"
+            bad_rb = AD.TensorPlanEntry(
+                name="model.decoder.layers.1.mlp.router.e_score_correction_bias",
+                role="router_bias",
+                category="router_raw",
+                codec="FP32_RAW",
+                placement="GPU",
+                shape=(128,),
+                dtype="BF16",
+                num_params=128,
+                packed_bytes=128 * 4,
+                layer_idx=1,
+                expert_idx=None,
+            )
+            AD.write_slqw5_eka1(p, adapter, [(bad_rb, AD.pack_tensor_by_codec([0.0] * 128, "FP32_RAW"))])
+
+    ok24a, c24a = _expect_error(_bad_write_dtype, ("ERR_WEIGHT_DTYPE",))
+    ok24b, c24b = _expect_error(_bad_write_rb_dtype, ("ERR_ROUTER_BIAS_DTYPE",))
+    controls["nc_24_write_slqw5_dtype_enforcement"] = {"passed": ok24a and ok24b, "codes": [c24a, c24b]}
+
+    # 25. CrossShardScaleResolver unconsumed prefetched_raw + strict JSON underflow & int-digits parity
+    def _unconsumed_prefetch() -> None:
+        r = AD.CrossShardScaleResolver({"a.weight": "s1.safetensors", "a.weight_scale_inv": "s2.safetensors"})
+        r.mark_consumed("a.weight_scale_inv")
+        r.prefetched_raw["orphan.weight_scale_inv"] = ({"dtype": "F32", "shape": [1]}, b"\x00\x00\x80\x3f")
+        r.verify_all_consumed()
+
+    ok25a, c25a = _expect_error(_unconsumed_prefetch, ("UNCONSUMED_WEIGHT_SCALE",))
+    ok25b, c25b = _expect_error(lambda: AD.load_json_strict_bytes(b'{"x": 1e-999}'), ("JSON_FLOAT_UNDERFLOW",))
+    ok25c, c25c = _expect_error(lambda: AD.load_json_strict_bytes(b'{"x": ' + b"9" * 4097 + b"}"), ("JSON_INT_DIGITS",))
+    controls["nc_25_prefetch_leak_and_json_underflow_parity"] = {
+        "passed": ok25a and ok25b and ok25c,
+        "codes": [c25a, c25b, c25c],
     }
 
     passed_n = sum(1 for v in controls.values() if v["passed"] is True)
