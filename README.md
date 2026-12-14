@@ -1,6 +1,6 @@
 # `sili-vertical`
 
-[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache--2.0-blue.svg)](./LICENSE) [![Showcase](https://img.shields.io/badge/showcase-GitHub%20Pages-ff3fd0.svg)](https://moissanite-labs.github.io/sili-vertical/)
 
 ---
 
