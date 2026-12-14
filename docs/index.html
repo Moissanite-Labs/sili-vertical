@@ -1,0 +1,452 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>sili-vertical · Moissanite Labs</title>
+<meta name="description" content="Lattice-quantised weights, 88 zero-spill CUDA kernels, bit-exact decode and 18/18 axiom-free Lean theorems: a 35-billion-parameter model at 79.68× on a laptop. By Moissanite Labs.">
+<link rel="canonical" href="https://moissanite-labs.github.io/sili-vertical/">
+<meta name="theme-color" content="#05040a">
+<meta name="color-scheme" content="dark">
+
+<!-- Open Graph (Facebook, LinkedIn, Slack, Discord, iMessage, WhatsApp, Telegram, Signal) -->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Moissanite Labs">
+<meta property="og:url" content="https://moissanite-labs.github.io/sili-vertical/">
+<meta property="og:title" content="sili-vertical · 35B parameters on an 8 GiB laptop GPU">
+<meta property="og:description" content="Lattice-quantised weights, 88 zero-spill CUDA kernels, bit-exact decode and 18/18 axiom-free Lean theorems: a 35-billion-parameter model at 79.68× on a laptop. By Moissanite Labs.">
+<meta property="og:image" content="https://moissanite-labs.github.io/sili-vertical/og.jpg">
+<meta property="og:image:secure_url" content="https://moissanite-labs.github.io/sili-vertical/og.jpg">
+<meta property="og:image:type" content="image/jpeg">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="35 billion parameters. An 8 GiB laptop GPU. Bit-exact. Formally proven. 14.67 GiB into 8 GiB, 79.68× faster, beside the 240 roots of E8 projected onto the Coxeter plane.">
+<meta property="og:locale" content="en_US">
+
+<!-- X / Twitter -->
+<meta name="twitter:card" content="summary_large_image">
+<meta name="twitter:title" content="sili-vertical · 35B parameters on an 8 GiB laptop GPU">
+<meta name="twitter:description" content="Lattice-quantised weights, 88 zero-spill CUDA kernels, bit-exact decode and 18/18 axiom-free Lean theorems: a 35-billion-parameter model at 79.68× on a laptop. By Moissanite Labs.">
+<meta name="twitter:image" content="https://moissanite-labs.github.io/sili-vertical/og.jpg">
+<meta name="twitter:image:alt" content="35 billion parameters. An 8 GiB laptop GPU. Bit-exact. Formally proven. 14.67 GiB into 8 GiB, 79.68× faster, beside the 240 roots of E8 projected onto the Coxeter plane.">
+
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="bg" aria-hidden="true"></canvas>
+<svg id="spiral" viewBox="0 0 100 62" aria-hidden="true"><path id="spiral-path" d=""/></svg>
+
+<!-- ───────────────────────────── HERO ───────────────────────────── -->
+<header id="hero">
+  <canvas id="hero-gl" aria-hidden="true"></canvas>
+  <div class="hero-inner">
+    <p class="kicker">Moissanite&nbsp;Labs <span class="sep">∘</span> <code>sili-vertical</code></p>
+    <h1>
+      <span class="h-line">35&thinsp;billion parameters.</span>
+      <span class="h-line">An 8&thinsp;GiB laptop GPU.</span>
+      <span class="h-line accent">Bit-exact. Formally proven.</span>
+    </h1>
+    <div class="hero-eq" aria-label="14.67 gibibytes of weights embedded into 8 gibibytes of VRAM, decoding at 11.95 tokens per second, 79.68 times faster">
+      <math display="block">
+        <mrow>
+          <mn>14.67</mn><mtext>&#x2009;GiB</mtext>
+          <mo>↪</mo>
+          <mn>8</mn><mtext>&#x2009;GiB</mtext>
+          <mspace width="0.8em"/>
+          <mo>⟹</mo>
+          <mspace width="0.8em"/>
+          <mn class="ticker" data-to="11.952" data-dp="3">0</mn><mtext>&#x2009;tok/s</mtext>
+          <mspace width="0.5em"/><mo>=</mo><mspace width="0.5em"/>
+          <mn class="ticker big" data-to="79.68" data-dp="2">0</mn><mo>×</mo>
+        </mrow>
+      </math>
+    </div>
+    <p class="hero-sub">Lattice-quantised weights. Hand-audited CUDA with zero register spill. A controller whose stability invariants are <em>theorems</em>, not comments.</p>
+    <div class="cta">
+      <a class="btn" href="https://github.com/Moissanite-Labs/sili-vertical"><span>Read the proofs on GitHub</span><svg viewBox="0 0 24 24"><path d="M4 12h15M13 5l7 7-7 7"/></svg></a>
+      <a class="btn ghost" href="#abstract"><span>∂/∂y&nbsp;&nbsp;scroll</span></a>
+    </div>
+  </div>
+  <p class="hero-caption">Fig. 0 — domain colouring of <math><mi>f</mi><mo>(</mo><mi>z</mi><mo>)</mo><mo>=</mo><mfrac><mrow><msup><mi>z</mi><mn>5</mn></msup><mo>−</mo><mn>1</mn></mrow><mrow><msup><mi>z</mi><mn>2</mn></msup><mo>+</mo><mi>c</mi><mo>(</mo><mi>t</mi><mo>)</mo></mrow></mfrac></math> under a hexagonal fold and a drifting disk automorphism. Move the pointer to move the pole.</p>
+</header>
+
+<main>
+
+<!-- ───────────────────────────── ABSTRACT ───────────────────────────── -->
+<section id="abstract" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">Abstract</span>
+    <h2>On running models that do not fit, on hardware that should not run them</h2>
+  </div>
+  <p class="lede">We collapse an entire inference stack into a single vertical: archive format, kernels, runtime, controller, and the proofs about the controller. Every claim below is backed by code, tests and receipts in the repository. These are the headline results.</p>
+
+  <div class="theorems">
+    <article class="thm" data-seed="1">
+      <svg class="guilloche" aria-hidden="true"></svg>
+      <p class="thm-label">Theorem 1 <span>(throughput)</span></p>
+      <p class="thm-num"><span class="ticker" data-to="79.68" data-dp="2">0</span>×</p>
+      <p class="thm-body"><code>Qwen4-35B-A3B</code> greedy decode at <b>11.952&nbsp;tok/s</b> on an RTX&nbsp;3080 <em>Laptop</em>, against a 0.15&nbsp;tok/s pure-Python baseline.</p>
+    </article>
+    <article class="thm" data-seed="2">
+      <svg class="guilloche" aria-hidden="true"></svg>
+      <p class="thm-label">Theorem 2 <span>(capacity)</span></p>
+      <p class="thm-num"><span class="ticker" data-to="14.67" data-dp="2">0</span><small>&thinsp;GiB</small> <i>↪</i> 8</p>
+      <p class="thm-body">A 14.67&nbsp;GiB archive served from 6.989&nbsp;GiB peak VRAM. 184 of 256 MoE experts sit hot on the GPU; the rest stream from <code>mmap</code> through AVX2.</p>
+    </article>
+    <article class="thm" data-seed="3">
+      <svg class="guilloche" aria-hidden="true"></svg>
+      <p class="thm-label">Theorem 3 <span>(silicon)</span></p>
+      <p class="thm-num"><span class="ticker" data-to="88" data-dp="0">0</span><small>&thinsp;kernels</small></p>
+      <p class="thm-body">Hand-written <code>sm_86</code> CUDA kernels, each at ≤&nbsp;48 registers with <b>0&nbsp;B</b> of spill, stack or local memory, checked against the disassembled SASS.</p>
+    </article>
+    <article class="thm" data-seed="4">
+      <svg class="guilloche" aria-hidden="true"></svg>
+      <p class="thm-label">Theorem 4 <span>(proof)</span></p>
+      <p class="thm-num"><span class="ticker" data-to="18" data-dp="0">0</span>/18 <i>⊢</i> <code class="axioms">[]</code></p>
+      <p class="thm-body">Lean&nbsp;4 theorems about the runtime controller that depend on <b>no axioms at all</b>. No Mathlib, no <code>sorry</code>, no floats.</p>
+    </article>
+    <article class="thm" data-seed="5">
+      <svg class="guilloche" aria-hidden="true"></svg>
+      <p class="thm-label">Theorem 5 <span>(determinism)</span></p>
+      <p class="thm-num"><span class="ticker" data-to="100" data-dp="0">0</span><small>%</small> <i>≡</i></p>
+      <p class="thm-body">Cold cache, warm cache, thermally soaked: identical tokens and identical SHA-256 of every FP32 logit vector, across all 32 decode steps.</p>
+    </article>
+    <article class="thm" data-seed="6">
+      <svg class="guilloche" aria-hidden="true"></svg>
+      <p class="thm-label">Theorem 6 <span>(density)</span></p>
+      <p class="thm-num"><span class="ticker" data-to="1.5625" data-dp="4">0</span><small>&thinsp;bpw</small></p>
+      <p class="thm-body">Weights snapped to a 64-point <math><msub><mi>D</mi><mn>4</mn></msub><mo>∪</mo><msubsup><mi>D</mi><mn>4</mn><mo>*</mo></msubsup></math> lattice codebook: 25&nbsp;bytes per 128 weights.</p>
+    </article>
+    <article class="thm" data-seed="7">
+      <svg class="guilloche" aria-hidden="true"></svg>
+      <p class="thm-label">Theorem 7 <span>(context)</span></p>
+      <p class="thm-num"><span class="ticker" data-to="128" data-dp="0">0</span><small>K</small> <i>⊂</i> 1.69<small>&thinsp;GiB</small></p>
+      <p class="thm-body">SiliQwen&nbsp;3.0 (Qwen2.5-1.5B) holds a 128K-token context in a 1,686&nbsp;MiB static arena. Zero bytes allocated dynamically over 1,000 decode steps. Position 131,072 is trapped.</p>
+    </article>
+    <article class="thm" data-seed="8">
+      <svg class="guilloche" aria-hidden="true"></svg>
+      <p class="thm-label">Theorem 8 <span>(free lunch)</span></p>
+      <p class="thm-num"><span class="ticker" data-to="0" data-dp="0">0</span><small>&thinsp;bpw</small> <i>→</i> 40/40</p>
+      <p class="thm-body">SiliQwen&nbsp;3.0 takes the key bias out of the KV cache at zero bits, using the linearity of RoPE. Needle-in-a-haystack recall goes from 0/40 to 40/40.</p>
+    </article>
+  </div>
+</section>
+
+<!-- ───────────────────────────── §1 LATTICES ───────────────────────────── -->
+<section id="lattices" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">§1</span>
+    <h2>Weights live on lattices</h2>
+  </div>
+  <div class="split">
+    <div class="prose">
+      <p>Scalar quantisation rounds each weight on its own. We round them <em>four or eight at a time</em> to the nearest point of the densest sphere packings known in those dimensions: <math><msub><mi>D</mi><mn>4</mn></msub></math> and <math><msub><mi>E</mi><mn>8</mn></msub></math>.</p>
+      <div class="display">
+        <math display="block">
+          <msub><mi>D</mi><mn>4</mn></msub><mo>=</mo>
+          <mo>{</mo><mi>x</mi><mo>∈</mo><msup><mi>ℤ</mi><mn>4</mn></msup><mo>:</mo>
+          <munderover><mo>∑</mo><mi>i</mi><mrow></mrow></munderover><msub><mi>x</mi><mi>i</mi></msub><mo>≡</mo><mn>0</mn><mspace width="0.3em"/><mo>(</mo><mi>mod</mi><mspace width="0.2em"/><mn>2</mn><mo>)</mo><mo>}</mo>
+        </math>
+        <math display="block">
+          <msub><mi>E</mi><mn>8</mn></msub><mo>=</mo><msub><mi>D</mi><mn>8</mn></msub><mo>∪</mo>
+          <mo>(</mo><msub><mi>D</mi><mn>8</mn></msub><mo>+</mo><mstyle scriptlevel="0"><mfrac><mn>1</mn><mn>2</mn></mfrac></mstyle><mi mathvariant="bold">1</mi><mo>)</mo>
+          <mspace width="1em"/>
+          <mi>κ</mi><mo>(</mo><msub><mi>E</mi><mn>8</mn></msub><mo>)</mo><mo>=</mo><mn>240</mn>
+        </math>
+      </div>
+      <p>The figure on the right is the 24-cell: the 24 shortest vectors of <math><msub><mi>D</mi><mn>4</mn></msub></math>, rotating through four dimensions. Below it are the 240 roots of <math><msub><mi>E</mi><mn>8</mn></msub></math>, projected onto the plane fixed by a Coxeter element of order 30. Your browser computes both from scratch on page load.</p>
+      <table class="codecs">
+        <thead><tr><th>codec</th><th>lattice</th><th>bytes / block</th><th>bpw</th></tr></thead>
+        <tbody>
+          <tr><td><code>D4/4D4*+H64</code></td><td><math><msub><mi>D</mi><mn>4</mn></msub><mo>∪</mo><msubsup><mi>D</mi><mn>4</mn><mo>*</mo></msubsup></math></td><td>25 / 128</td><td>1.5625</td></tr>
+          <tr><td><code>D4_SHIFT256+H128</code></td><td>shifted <math><msub><mi>D</mi><mn>4</mn></msub></math></td><td>33 / 128</td><td>2.0625</td></tr>
+          <tr><td><code>D4_SHIFT256+H64</code></td><td>shifted <math><msub><mi>D</mi><mn>4</mn></msub></math></td><td>17 / 64</td><td>2.125</td></tr>
+          <tr><td><code>E8/16E8+H64</code></td><td><math><msub><mi>E</mi><mn>8</mn></msub></math></td><td>33 / 64</td><td>4.125</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <div class="figs">
+      <figure class="fig">
+        <canvas id="cell24" class="viz square"></canvas>
+        <figcaption>Fig. 1 — the 24-cell, <math><msub><mi>D</mi><mn>4</mn></msub></math> roots <math><mo>±</mo><msub><mi>e</mi><mi>i</mi></msub><mo>±</mo><msub><mi>e</mi><mi>j</mi></msub></math>, 96 edges, double rotation in the <math><mi>x</mi><mi>w</mi></math> and <math><mi>y</mi><mi>z</mi></math> planes.</figcaption>
+      </figure>
+      <figure class="fig">
+        <canvas id="e8" class="viz square"></canvas>
+        <figcaption>Fig. 2 — <math><msub><mi>E</mi><mn>8</mn></msub></math> Petrie projection: 240 roots in 8 rings of 30, 6,720 edges at <math><mo>⟨</mo><mi>α</mi><mo>,</mo><mi>β</mi><mo>⟩</mo><mo>=</mo><mn>1</mn></math>.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────────────────────── §2 HADAMARD ───────────────────────────── -->
+<section id="hadamard" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">§2</span>
+    <h2>Rotate first, so the outliers have nowhere to hide</h2>
+  </div>
+  <div class="split rev">
+    <div class="prose">
+      <p>A single outlier weight wrecks the scale of its whole block. Before quantising, every block of 64 is multiplied by an orthonormal Walsh–Hadamard matrix, which spreads one spike evenly across 64 coordinates. Energy is unchanged. The peak is not.</p>
+      <div class="display">
+        <math display="block">
+          <msub><mi>H</mi><mrow><mn>2</mn><mi>n</mi></mrow></msub><mo>=</mo>
+          <mtable class="bmat"><mtr><mtd><msub><mi>H</mi><mi>n</mi></msub></mtd><mtd><msub><mi>H</mi><mi>n</mi></msub></mtd></mtr><mtr><mtd><msub><mi>H</mi><mi>n</mi></msub></mtd><mtd><mo>−</mo><msub><mi>H</mi><mi>n</mi></msub></mtd></mtr></mtable>
+          <mspace width="1em"/>
+          <msub><mi>H</mi><mn>64</mn></msub><mo>=</mo><msubsup><mi>H</mi><mn>2</mn><mrow><mo>⊗</mo><mn>6</mn></mrow></msubsup>
+          <mspace width="1em"/>
+          <msubsup><mi>H</mi><mn>64</mn><mi>T</mi></msubsup><msub><mi>H</mi><mn>64</mn></msub><mo>=</mo><mn>64</mn><mi>I</mi>
+        </math>
+      </div>
+      <p>In silicon it is six butterfly stages. One warp holds 64 floats in 32 lanes; the first stage is local and the other five are <code>__shfl_xor_sync</code> exchanges. That's 384 adds instead of 4,096 multiplies, and no shared memory.</p>
+<pre class="code"><span class="c">/* csrc/quant_kernels.cu · k_fwht64 */</span>
+<span class="k">for</span> (<span class="k">int</span> mask = <span class="n">16</span>; mask &gt;= <span class="n">1</span>; mask &gt;&gt;= <span class="n">1</span>) {
+    <span class="k">float</span> oa = <span class="f">__shfl_xor_sync</span>(<span class="n">0xFFFFFFFFU</span>, a, mask);
+    <span class="k">float</span> ob = <span class="f">__shfl_xor_sync</span>(<span class="n">0xFFFFFFFFU</span>, b, mask);
+    <span class="k">int</span> hi = (lane &amp; mask) != <span class="n">0</span>;
+    a = hi ? (oa - a) : (a + oa);
+    b = hi ? (ob - b) : (b + ob);
+}</pre>
+      <p>The same idea, Kronecker-factored, compresses the KV cache: <math><msub><mi>H</mi><mn>8</mn></msub><mo>⊗</mo><mtext>Had.16.3</mtext></math> (Sylvester × Sloane, crest factor 1), with Lloyd–Max centroids, gives <b>3.0625&nbsp;bpw KV</b>, a <b>5.22×</b> reduction, and it needs no calibration data.</p>
+      <ul class="facts">
+        <li><b>29.25×</b> outlier-margin lift with the orthonormal Hadamard-64 shroud, against <b>1.0×</b> for a matched-norm permutation/sign-flip null</li>
+        <li><b>7.75×</b> lower 4-bit MSE on outlier streams</li>
+      </ul>
+    </div>
+    <div class="figs">
+      <figure class="fig">
+        <canvas id="hmat" class="viz square"></canvas>
+        <figcaption>Fig. 3 — <math><msub><mi>H</mi><mn>64</mn></msub></math>: 4,096 signs, mutually orthogonal rows. The highlighted row is in use; its sequency (sign changes) is shown.</figcaption>
+      </figure>
+      <figure class="fig">
+        <canvas id="butterfly" class="viz wide"></canvas>
+        <figcaption>Fig. 4 — the FWHT butterfly network. A single spike enters on the left and leaves flat on the right.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────────────────────── §3 ROPE ───────────────────────────── -->
+<section id="rope" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">§3</span>
+    <h2>A zero-bit fix, by linearity</h2>
+  </div>
+  <div class="split">
+    <div class="prose">
+      <p>Qwen2 attention carries large key biases, with magnitudes of about 5 to 30. Quantise them into the KV cache and long-context recall collapses. But rotary embeddings are <em>linear</em>:</p>
+      <div class="display big-eq">
+        <math display="block">
+          <mi>RoPE</mi><mo>(</mo><mi>k</mi><mo>+</mo><msub><mi>b</mi><mi>k</mi></msub><mo>)</mo>
+          <mo>=</mo>
+          <mi>RoPE</mi><mo>(</mo><mi>k</mi><mo>)</mo><mo>+</mo><mi>RoPE</mi><mo>(</mo><msub><mi>b</mi><mi>k</mi></msub><mo>)</mo>
+        </math>
+        <math display="block">
+          <msubsup><mi>q</mi><mi>rot</mi><mi>T</mi></msubsup><msub><mi>R</mi><mi>m</mi></msub><mo>(</mo><mi>k</mi><mo>+</mo><msub><mi>b</mi><mi>k</mi></msub><mo>)</mo>
+          <mo>=</mo>
+          <mrow class="ta"><msubsup><mi>q</mi><mi>rot</mi><mi>T</mi></msubsup><msub><mi>R</mi><mi>m</mi></msub><mi>k</mi></mrow>
+          <mo>+</mo>
+          <mrow class="tb"><msubsup><mi>q</mi><mi>rot</mi><mi>T</mi></msubsup><msub><mi>R</mi><mi>m</mi></msub><msub><mi>b</mi><mi>k</mi></msub></mrow>
+        </math>
+        <p class="legend"><span class="la">▬ quantised KV</span>&emsp;<span class="lb">▬ rebuilt analytically · 0 bits</span></p>
+      </div>
+      <p>We cache only <math><msub><mi>W</mi><mi>k</mi></msub><mi>h</mi></math> and rebuild the bias term analytically on the query side. The cache gets no extra bits, and the bias contributes no quantisation error.</p>
+      <div class="bars" id="ropebars">
+        <div class="bar-row"><span class="bl">bias split <math><mo>(</mo><mn>0</mn><mtext>&#x2009;bpw</mtext><mo>)</mo></math></span><span class="bt"><i style="--w:100%"></i></span><span class="bv">40/40</span></div>
+        <div class="bar-row bad"><span class="bl">bias in cache</span><span class="bt"><i style="--w:0.6%"></i></span><span class="bv">0/40</span></div>
+        <div class="bar-row bad"><span class="bl">wrong bias</span><span class="bt"><i style="--w:0.6%"></i></span><span class="bv">0/40</span></div>
+      </div>
+      <p class="small">Passkey retrieval, <math><mi>N</mi><mo>=</mo><mn>40</mn></math>, at 3.0625&nbsp;bpw KV. WikiText-2 perplexity is <b>10.847</b> with the split, <b>26,464.5</b> without it, and <b>64,368.2</b> with a mis-applied bias.</p>
+    </div>
+    <div class="figs">
+      <figure class="fig">
+        <canvas id="ropeviz" class="viz square"></canvas>
+        <figcaption>Fig. 5 — <math><msub><mi>R</mi><mi>m</mi></msub></math> acting on 8 frequency planes at once. In each one the parallelogram <math><mi>k</mi><mo>,</mo><msub><mi>b</mi><mi>k</mi></msub><mo>,</mo><mi>k</mi><mo>+</mo><msub><mi>b</mi><mi>k</mi></msub></math> rotates rigidly, so rotation commutes with addition.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────────────────────── §4 DETERMINISM ───────────────────────────── -->
+<section id="determinism" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">§4</span>
+    <h2>Three passes, one answer</h2>
+  </div>
+  <div class="split rev">
+    <div class="prose">
+      <p>Each benchmark runs three times: a <b>cold</b> page cache (evicted with <code>POSIX_FADV_DONTNEED</code>), a <b>warm</b> one, and a GPU that has been <b>thermally soaked</b> for 10&nbsp;s first. Clocks, power draw, temperature and page faults all change between passes. The output does not change at all.</p>
+      <div class="display">
+        <math display="block">
+          <mo>∀</mo><mi>t</mi><mo>∈</mo><mo>[</mo><mn>1</mn><mo>,</mo><mn>32</mn><mo>]</mo><mo>:</mo><mspace width="0.5em"/>
+          <mi>SHA256</mi><mo>(</mo><msubsup><mi>ℓ</mi><mi>t</mi><mtext>cold</mtext></msubsup><mo>)</mo>
+          <mo>=</mo><mi>SHA256</mi><mo>(</mo><msubsup><mi>ℓ</mi><mi>t</mi><mtext>warm</mtext></msubsup><mo>)</mo>
+          <mo>=</mo><mi>SHA256</mi><mo>(</mo><msubsup><mi>ℓ</mi><mi>t</mi><mtext>soak</mtext></msubsup><mo>)</mo>
+        </math>
+      </div>
+      <table class="passes">
+        <thead><tr><th>pass</th><th>majflt</th><th>W</th><th>°C</th><th>TTFT&nbsp;ms</th><th>tok/s</th></tr></thead>
+        <tbody>
+          <tr><td><span class="dot r"></span>cold</td><td>161,236</td><td>42.9</td><td>68</td><td>2,933</td><td><b>10.806</b></td></tr>
+          <tr><td><span class="dot g"></span>warm</td><td>0</td><td>63.4</td><td>70</td><td>1,352</td><td><b>11.278</b></td></tr>
+          <tr><td><span class="dot b"></span>soaked</td><td>0</td><td>70.4</td><td>76</td><td>1,339</td><td><b>11.952</b></td></tr>
+        </tbody>
+      </table>
+      <p class="small">Qwen4-35B-A3B, 14.67&nbsp;GiB <code>.slqw v4</code> archive, <code>packed_q5</code> KV at 5,845&nbsp;B/token, 32 greedy tokens. Energy on laptop GPUs is not reproducible run-to-run; wattage is shown for context, not claimed.</p>
+    </div>
+    <div class="figs">
+      <figure class="fig">
+        <canvas id="rgb" class="viz square"></canvas>
+        <figcaption>Fig. 6 — an epicycle curve whose coefficients are the archive's SHA-256, drawn three times in pure <span class="rr">red</span>, <span class="gg">green</span> and <span class="bb">blue</span> with additive blending. The passes start apart and converge. Where they agree bit-for-bit, the light adds up to white.</figcaption>
+      </figure>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────────────────────── §5 PROOF ───────────────────────────── -->
+<section id="proof" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">§5</span>
+    <h2>The controller is a theorem</h2>
+  </div>
+  <p class="lede">The runtime throttles prefetching and adaptation from live telemetry such as page faults, temperature and power. Its safety properties are written in pure-<code>Init</code> Lean&nbsp;4.36.0, with integers and fixed-point arithmetic and nothing else, and the kernel checks them from a fresh start.</p>
+  <div class="split">
+    <div class="lean">
+<pre class="code"><span class="k">theorem</span> <span class="f">atomic_rollback_exact_z</span> (wBase delta : <span class="t">Z</span>) :
+    zEq (rollbackLoraZ (applyLoraZ wBase delta) delta) wBase :=
+  zAdd_sub_cancel wBase delta
+
+<span class="k">theorem</span> <span class="f">three_factor_zero_annihilation</span> (gSurp gSom gSafe : <span class="t">Nat</span>)
+    (h : gSurp = <span class="n">0</span> ∨ gSom = <span class="n">0</span> ∨ gSafe = <span class="n">0</span>) :
+    threeFactorGate gSurp gSom gSafe = <span class="n">0</span>
+
+<span class="k">theorem</span> <span class="f">hormone_step_bibo</span> (alpha h u hMax : <span class="t">Nat</span>)
+    (_hAlpha : alpha ≤ <span class="n">1024</span>) (hh : h ≤ hMax) (hu : u ≤ hMax) :
+    leakyUpdate alpha h u ≤ hMax
+
+<span class="k">theorem</span> <span class="f">causal_dag_strict_ordering</span> (u v : <span class="t">Stage</span>)
+    (hp : CausalPath u v) : stageDepth u &lt; stageDepth v</pre>
+      <canvas id="dag" class="viz wide"></canvas>
+    </div>
+    <div class="term" id="term" aria-label="Lean axiom check output">
+      <div class="term-bar"><i></i><i></i><i></i><span>lake env lean VerifyAxioms.lean</span></div>
+      <pre id="term-out"></pre>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────────────────────── §6 OPERATORS ───────────────────────────── -->
+<section id="operators" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">§6</span>
+    <h2>Six operators borrowed from physics</h2>
+  </div>
+  <p class="lede">Fuel-injector jets, shock-wave diffusers, inline-six crankshafts. Each mechanism solves a problem with the same algebra as a bottleneck in inference. We ported each one with exact rational arithmetic and a negative control that shows it fails where it should.</p>
+  <div class="ops">
+    <article class="op">
+      <canvas class="opviz" data-op="tji"></canvas>
+      <h3>Multi-jet covering</h3>
+      <p><math><mo>⌈</mo><mi>R</mi><mo>/</mo><mi>M</mi><mo>⌉</mo></math> covering: 48 → 6 with eight equispaced jets. Proof-DAG reachability rises from 0.16 to 0.93, a <b>5.8125×</b> gain. Clustered jets get no gain.</p>
+    </article>
+    <article class="op">
+      <canvas class="opviz" data-op="kkt"></canvas>
+      <h3>KKT co-state water-filling</h3>
+      <p>Mixed-precision bits poured to a single level <math><msup><mi>λ</mi><mo>*</mo></msup></math>. Distortion drops by exactly <math><mfrac><mn>92</mn><mn>29</mn></mfrac></math> at equal bits, and no swap of bits improves it.</p>
+    </article>
+    <article class="op">
+      <canvas class="opviz" data-op="brocot"></canvas>
+      <h3>Stern–Brocot scales</h3>
+      <p>Rational scales by mediant descent in <math><mi>S</mi><mi>L</mi><mo>(</mo><mn>2</mn><mo>,</mo><mi>ℤ</mi><mo>)</mo></math>, unimodular at every step. Wins 32 of 32 against dyadic grids, with <b>197.79×</b> lower geomean error at <math><mi>Q</mi><mo>=</mo><mn>1024</mn></math>.</p>
+    </article>
+    <article class="op">
+      <canvas class="opviz" data-op="osw"></canvas>
+      <h3>Oswatitsch staging</h3>
+      <p>Multi-stage loss falls as <math><mn>1</mn><mo>/</mo><msup><mi>N</mi><mn>2</mn></msup></math> under equal splits. A <math><mo>(</mo><mfrac><mn>3</mn><mn>4</mn></mfrac><mo>,</mo><mfrac><mn>1</mn><mn>4</mn></mfrac><mo>)</mo></math> skew costs exactly <math><mfrac><mn>7</mn><mn>4</mn></mfrac></math>. Area-rule curvature goes from 46 to 0.</p>
+    </article>
+    <article class="op">
+      <canvas class="opviz" data-op="inline6"></canvas>
+      <h3>Inline-6 antithetic ES</h3>
+      <p>Mirror-symmetric perturbations cancel first- and second-order forces exactly in <math><mi>ℤ</mi><mo>[</mo><msqrt><mo>−</mo><mn>3</mn></msqrt><mo>]</mo></math>, cutting ES gradient MSE by more than <b>4,400×</b> against IID sampling.</p>
+    </article>
+    <article class="op">
+      <canvas class="opviz" data-op="had"></canvas>
+      <h3>Hadamard-64 shroud</h3>
+      <p>An outlier stream lifted above the <math><msub><mi>σ</mi><mi>c</mi></msub><mo>=</mo><mn>1</mn></math> cavitation threshold: <b>29.25×</b> margin and <b>7.75×</b> lower 4-bit MSE. The matched-norm null control stays at exactly 1.0×.</p>
+    </article>
+  </div>
+</section>
+
+<!-- ───────────────────────────── §7 SILICON ───────────────────────────── -->
+<section id="silicon" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">§7</span>
+    <h2>88 kernels, 0 bytes spilled</h2>
+  </div>
+  <p class="lede">An Ampere SM has 64K registers per SM. Spill past your budget and the compiler quietly sends values to local memory, which on a laptop is often the whole performance story. Every kernel below compiles at <b>≤&nbsp;48 registers</b>. A build gate greps the disassembled SASS and fails on any <code>LDL</code> or <code>STL</code>.</p>
+  <div class="display">
+    <math display="block">
+      <munder><mo>∀</mo><mrow><mi>κ</mi><mo>∈</mo><mi>𝒦</mi></mrow></munder><mspace width="0.4em"/>
+      <mi>regs</mi><mo>(</mo><mi>κ</mi><mo>)</mo><mo>≤</mo><mn>48</mn>
+      <mspace width="0.5em"/><mo>∧</mo><mspace width="0.5em"/>
+      <mo>#</mo><mo>{</mo><mi>LDL</mi><mo>,</mo><mi>STL</mi><mo>}</mo><mo>(</mo><mi>κ</mi><mo>)</mo><mo>=</mo><mn>0</mn>
+      <mspace width="1em"/><mo>|</mo><mi>𝒦</mi><mo>|</mo><mo>=</mo><mn>26</mn><mo>+</mo><mn>62</mn>
+    </math>
+  </div>
+  <p class="wall-label"><code>csrc/quant_kernels.cu</code> · 26 kernels <span class="hint">· hover a tile to change its multiplier</span></p>
+  <div class="wall" id="wall-sv"></div>
+  <p class="wall-label"><code>runtimes/siliqwen/kernels/siliqwen3_*</code> · 62 template instances, including HMMA tensor-core GEMM, <code>dp4a</code> GEMV, and split-K attention, with Hamming(72,64) SECDED inline</p>
+  <div class="wall mini" id="wall-sq"></div>
+  <figure class="fig arena">
+    <canvas id="arena" class="viz strip"></canvas>
+    <figcaption>Fig. 7 — the SiliQwen&nbsp;3.0 static arena on an 8&nbsp;GiB card. <code>B=1 @ 128K</code> fits in 1,686.44&nbsp;MiB (2,076&nbsp;MiB live), and <code>B=16 @ 32K</code> in 3,744.44&nbsp;MiB. Nothing is allocated after start-up, so fragmentation cannot happen.</figcaption>
+  </figure>
+</section>
+
+<!-- ───────────────────────────── §8 STACK ───────────────────────────── -->
+<section id="stack" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">§8</span>
+    <h2>The stack, as an exact sequence</h2>
+  </div>
+  <p class="lede">Most stacks fail at the seams between layers. Here each layer's output is exactly the next one's input. Tap a term to read its source.</p>
+  <div class="exact">
+    <span class="z">0</span><span class="arr">→</span>
+    <a href="https://github.com/Moissanite-Labs/sili-vertical/tree/main/csrc"><b>csrc</b><small>C11 AVX2 · CUDA sm_86 · fail-closed mmap</small></a><span class="arr">→</span>
+    <a href="https://github.com/Moissanite-Labs/sili-vertical/tree/main/src/sili_vertical"><b>src</b><small>runtime · packer · operators</small></a><span class="arr">→</span>
+    <a href="https://github.com/Moissanite-Labs/sili-vertical/tree/main/lean"><b>lean</b><small>18/18 theorems · [] axioms</small></a><span class="arr">→</span>
+    <a href="https://github.com/Moissanite-Labs/sili-vertical/tree/main/bench"><b>bench</b><small>cold · warm · soaked</small></a><span class="arr">→</span>
+    <a href="https://github.com/Moissanite-Labs/sili-vertical/tree/main/runtimes/siliqwen"><b>runtimes</b><small>siliqwen · 62 kernels · 128K</small></a><span class="arr">→</span>
+    <span class="z">0</span>
+  </div>
+  <div class="models">
+    <p class="wall-label">The <code>.slqw v5</code> universal packer covers 11 open-weight models, 10 architecture families and 9 lineages: dense, MoE, Mamba-2 hybrids, and MLA.</p>
+    <div class="chips">
+      <span>Qwen4-35B-A3B</span><span>gemma-4-31B-it</span><span>gemma-4-26B-A4B-it</span><span>Nemotron-3.5-Lightning-30B-A3B</span><span>gpt-oss-20b</span><span>Devstral-Small-2-24B</span><span>Ministral-3-14B-Reasoning</span><span>Muse-Glimmer-30B</span><span>Inkling-2-Mini</span><span>Goedel-Prover-V3</span><span>EKA-1 · A3-MLA + LatentMoE + Mamba-2</span>
+    </div>
+  </div>
+</section>
+
+<!-- ───────────────────────────── ERRATA ───────────────────────────── -->
+<section id="errata" class="paper">
+  <div class="sec-head">
+    <span class="sec-num">Remark</span>
+    <h2>We publish our misses</h2>
+  </div>
+  <div class="errata">
+    <p>Every result is pre-registered and we ship the verdict either way. On SiliQwen&nbsp;3.0, the throughput targets of 190 and 1,300&nbsp;tok/s were missed by <b>1.1%</b> and <b>2.8%</b>. The strict CUDA-vs-Python logit cosine targets were missed because of BF16 rounding at quantisation boundaries, and that is disclosed verbatim. All GPU numbers come from uncontrolled laptop runs, and laptop energy figures are withheld until a controlled rerun. The receipts are in <a href="https://github.com/Moissanite-Labs/sili-vertical/blob/main/runtimes/siliqwen/docs/V3_VERDICT.json"><code>V3_VERDICT.json</code></a>.</p>
+  </div>
+</section>
+
+</main>
+
+<footer>
+  <svg id="qed" viewBox="-50 -50 100 100" aria-hidden="true"></svg>
+  <p class="qed-line">The proofs are in the repository. Literally.</p>
+  <a class="btn" href="https://github.com/Moissanite-Labs/sili-vertical"><span>github.com/Moissanite-Labs/sili-vertical</span><svg viewBox="0 0 24 24"><path d="M4 12h15M13 5l7 7-7 7"/></svg></a>
+  <p class="fine">Apache-2.0 · Moissanite Labs · every figure on this page is computed live in your browser, with no images, libraries or trackers <span class="tomb">∎</span></p>
+</footer>
+
+<script src="main.js"></script>
+</body>
+</html>

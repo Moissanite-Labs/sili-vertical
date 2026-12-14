@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<!--
+  Source for the social-preview card (../og.jpg, 1200×630) and touch icon (../apple-touch-icon.png).
+  Regenerate with:  node docs/og/render.cjs   (needs Playwright + Chromium)
+  ?icon=1 renders the square icon instead of the card.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="robots" content="noindex">
+<title>sili-vertical · share card</title>
+<style>
+  html, body { margin: 0; background: #05040a; }
+  body { width: 1200px; height: 630px; position: relative; overflow: hidden; color: #ece9ff;
+         font-family: "STIX Two Text", "Latin Modern Roman", "Iowan Old Style", Georgia, serif; }
+  canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #shade { position: absolute; inset: 0;
+    background: linear-gradient(90deg, rgba(5,4,10,0.94) 0%, rgba(5,4,10,0.86) 44%, rgba(5,4,10,0.35) 64%, rgba(5,4,10,0.1) 100%),
+                linear-gradient(0deg, rgba(5,4,10,0.6) 0%, transparent 30%); }
+  #frame { position: absolute; inset: 18px; border: 1px solid rgba(138,107,255,0.35); pointer-events: none; }
+  #frame::before, #frame::after { content: ""; position: absolute; width: 22px; height: 22px; border: 2px solid #5ef2ff; }
+  #frame::before { left: -2px; top: -2px; border-right: 0; border-bottom: 0; }
+  #frame::after { right: -2px; bottom: -2px; border-left: 0; border-top: 0; border-color: #ff3fd0; }
+  .txt { position: absolute; left: 70px; top: 98px; width: 700px; }
+  .kicker { font: 500 17px/1 "JetBrains Mono", ui-monospace, monospace; letter-spacing: 0.3em; text-transform: uppercase; color: #9a94c4; }
+  .kicker b { color: #5ef2ff; font-weight: 500; letter-spacing: 0.06em; text-transform: none; }
+  .kicker i { color: #ff3fd0; font-style: normal; margin: 0 0.5em; }
+  h1 { margin: 26px 0 0; font-weight: 400; font-size: 56px; line-height: 1.04; letter-spacing: -0.015em; }
+  h1 span { display: block; }
+  h1 .acc { font-style: italic; background: linear-gradient(90deg, #ff3fd0, #ff8a3d 30%, #e8ff3a 55%, #5ef2ff 85%);
+            -webkit-background-clip: text; background-clip: text; color: transparent; padding-bottom: 6px; }
+  .eq { display: inline-block; margin-top: 30px; padding: 12px 20px; font-size: 32px; white-space: nowrap;
+        border: 1px solid rgba(138,107,255,0.5); background: rgba(5,4,10,0.75); box-shadow: 0 0 40px rgba(138,107,255,0.25); }
+  .eq .op { color: #ff3fd0; margin: 0 0.3em; } .eq .y { color: #e8ff3a; }
+  .chips { margin-top: 26px; display: flex; gap: 10px; }
+  .chips span { font: 15px/1 "JetBrains Mono", ui-monospace, monospace; padding: 9px 12px; color: #d6d2ff;
+                border: 1px solid rgba(94,242,255,0.45); background: rgba(5,4,10,0.7); }
+  .chips em { color: #e8ff3a; font-style: normal; }
+  .url { position: absolute; right: 44px; bottom: 36px; font: 15px/1 "JetBrains Mono", ui-monospace, monospace; color: #9a94c4; }
+  .cap { position: absolute; right: 44px; top: 36px; font: italic 15px/1 Georgia, serif; color: rgba(236,233,255,0.75); }
+  body.icon { width: 512px; height: 512px; }
+  body.icon .txt, body.icon #shade, body.icon .url, body.icon .cap, body.icon #frame { display: none; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+<div id="shade"></div>
+<canvas id="e8"></canvas>
+<div id="frame"></div>
+<div class="txt">
+  <div class="kicker">Moissanite Labs<i>∘</i><b>sili-vertical</b></div>
+  <h1><span>35 billion parameters.</span><span>An 8 GiB laptop GPU.</span><span class="acc">Bit-exact. Formally proven.</span></h1>
+  <div class="eq">14.67 GiB<span class="op">↪</span>8 GiB<span class="op">⟹</span><span class="y">79.68×</span> faster</div>
+  <div class="chips"><span><em>88</em> zero-spill kernels</span><span><em>18/18</em> theorems ⊢ <em>[]</em></span><span><em>1.5625</em> bpw lattices</span></div>
+</div>
+<div class="cap">E₈ · 240 roots in the Coxeter plane</div>
+<div class="url">moissanite-labs.github.io/sili-vertical</div>
+<script>
+(() => {
+  const ICON = new URLSearchParams(location.search).has("icon");
+  if (ICON) document.body.classList.add("icon");
+  const W = ICON ? 512 : 1200, H = ICON ? 512 : 630, TAU = Math.PI * 2;
+
+  /* background: the hero's domain colouring, frozen at one instant */
+  const gc = document.getElementById("gl"); gc.width = W; gc.height = H;
+  const gl = gc.getContext("webgl", { preserveDrawingBuffer: true });
+  if (gl && !ICON) {
+    const fs = `precision highp float; uniform vec2 R; uniform float T;
+    #define PI 3.14159265359
+    vec2 cm(vec2 a, vec2 b){ return vec2(a.x*b.x - a.y*b.y, a.x*b.y + a.y*b.x); }
+    vec2 cd(vec2 a, vec2 b){ return vec2(a.x*b.x + a.y*b.y, a.y*b.x - a.x*b.y) / max(dot(b,b), 1e-9); }
+    vec3 pal(float t){ return 0.5 + 0.5*cos(2.*PI*(t + vec3(0.0, 0.33, 0.67))); }
+    float line(float x, float w){ float d = abs(fract(x) - 0.5); return smoothstep(0.5 - w, 0.5, d); }
+    void main(){
+      vec2 uv = (gl_FragCoord.xy - vec2(0.72, 0.5)*R) / min(R.x, R.y);
+      vec2 p = uv * 2.2; float r = length(p), a = atan(p.y, p.x);
+      float s = 2.*PI/6.; a = mod(a + T*0.025, s); a = abs(a - 0.5*s);
+      vec2 z = r * vec2(cos(a), sin(a));
+      vec2 c = 0.55 * vec2(cos(T*0.11), sin(T*0.083));
+      z = cd(z - c, vec2(1., 0.) - cm(vec2(c.x, -c.y), z));
+      vec2 m = 0.35 * vec2(sin(T*0.13), cos(T*0.17));
+      vec2 z2 = cm(z, z), z5 = cm(cm(z2, z2), z);
+      vec2 f = cd(z5 - vec2(1., 0.), z2 + m); f = cm(f, f) * 0.35 + z;
+      float ph = atan(f.y, f.x) / (2.*PI), lm = log(length(f) + 1e-6);
+      vec3 col = pow(pal(ph + lm*0.07 + T*0.02), vec3(1.7));
+      col *= 0.30 + 0.70*pow(fract(lm*1.25 - T*0.12), 0.55);
+      col += (line(ph*18.0, 0.035) + line(lm*2.5 - T*0.3, 0.03)) * vec3(0.55, 0.95, 1.0) * 0.55;
+      col = mix(col, col*vec3(0.75, 0.55, 1.15), 0.35);
+      gl_FragColor = vec4(col * 0.8, 1.0);
+    }`;
+    const sh = (t, src) => { const o = gl.createShader(t); gl.shaderSource(o, src); gl.compileShader(o); return o; };
+    const pr = gl.createProgram();
+    gl.attachShader(pr, sh(gl.VERTEX_SHADER, "attribute vec2 p; void main(){ gl_Position = vec4(p, 0., 1.); }"));
+    gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, fs)); gl.linkProgram(pr); gl.useProgram(pr);
+    gl.bindBuffer(gl.ARRAY_BUFFER, gl.createBuffer());
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+    gl.viewport(0, 0, W, H);
+    gl.uniform2f(gl.getUniformLocation(pr, "R"), W, H); gl.uniform1f(gl.getUniformLocation(pr, "T"), 31.5);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  /* foreground: E8 roots projected onto the Coxeter plane (same construction as the site) */
+  const roots = [];
+  for (let i = 0; i < 8; i++) for (let j = i + 1; j < 8; j++) for (const a of [1, -1]) for (const b of [1, -1]) { const v = Array(8).fill(0); v[i] = a; v[j] = b; roots.push(v); }
+  for (let m = 0; m < 256; m++) { let c = 0; for (let k = 0; k < 8; k++) c += (m >> k) & 1; if (c % 2) continue; roots.push(Array.from({ length: 8 }, (_, k) => (m >> k) & 1 ? -0.5 : 0.5)); }
+  const dot = (a, b) => a.reduce((s, x, i) => s + x * b[i], 0);
+  const S = [[.5,-.5,-.5,-.5,-.5,-.5,-.5,.5],[1,1,0,0,0,0,0,0],[-1,1,0,0,0,0,0,0],[0,-1,1,0,0,0,0,0],[0,0,-1,1,0,0,0,0],[0,0,0,-1,1,0,0,0],[0,0,0,0,-1,1,0,0],[0,0,0,0,0,-1,1,0]];
+  const refl = (a, v) => { const c = 2 * dot(a, v) / dot(a, a); return v.map((x, i) => x - c * a[i]); };
+  const Wc = (v) => { for (let k = S.length - 1; k >= 0; k--) v = refl(S[k], v); return v; };
+  const orb = [[0.31, 0.12, -0.71, 0.23, 0.92, -0.41, 0.17, 0.05]]; for (let k = 1; k < 30; k++) orb.push(Wc(orb[k - 1]));
+  const re = Array(8).fill(0), im = Array(8).fill(0);
+  for (let k = 0; k < 30; k++) { const th = -TAU * k / 30; for (let i = 0; i < 8; i++) { re[i] += Math.cos(th) * orb[k][i]; im[i] += Math.sin(th) * orb[k][i]; } }
+  const n1 = Math.sqrt(dot(re, re)), n2 = Math.sqrt(dot(im, im));
+  const P = roots.map((r) => [dot(r, re) / n1, dot(r, im) / n2]);
+  const rad = P.map(([x, y]) => Math.hypot(x, y));
+  const radii = [...new Set(rad.map((x) => x.toFixed(4)))].map(Number).sort((a, b) => a - b);
+  const ring = rad.map((x) => radii.findIndex((q) => Math.abs(q - x) < 1e-3));
+  const hue = [190, 205, 230, 260, 290, 315, 335, 60];
+
+  const ec = document.getElementById("e8"); ec.width = W * 2; ec.height = H * 2;
+  const ctx = ec.getContext("2d"); ctx.scale(2, 2);
+  const cx = ICON ? W / 2 : 930, cy = H / 2 + 6, sc = ICON ? 200 : 218, rot = 0.052;
+  const X = (p) => cx + (p[0] * Math.cos(rot) - p[1] * Math.sin(rot)) * sc;
+  const Y = (p) => cy + (p[0] * Math.sin(rot) + p[1] * Math.cos(rot)) * sc;
+  if (!ICON) {
+    const g = ctx.createRadialGradient(cx, cy, 0, cx, cy, sc * 1.25);
+    g.addColorStop(0, "rgba(5,4,10,0.82)"); g.addColorStop(0.8, "rgba(5,4,10,0.55)"); g.addColorStop(1, "rgba(5,4,10,0)");
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(cx, cy, sc * 1.25, 0, TAU); ctx.fill();
+  }
+  ctx.globalCompositeOperation = "lighter";
+  ctx.lineWidth = ICON ? 0.9 : 0.55;
+  for (let rg = 0; rg < 8; rg++) {
+    ctx.strokeStyle = `hsla(${hue[rg]},100%,60%,${ICON ? 0.16 : 0.12})`; ctx.beginPath();
+    for (let i = 0; i < 240; i++) for (let j = i + 1; j < 240; j++) {
+      if (Math.min(ring[i], ring[j]) !== rg || Math.abs(dot(roots[i], roots[j]) - 1) > 1e-9) continue;
+      ctx.moveTo(X(P[i]), Y(P[i])); ctx.lineTo(X(P[j]), Y(P[j]));
+    }
+    ctx.stroke();
+  }
+  for (let i = 0; i < 240; i++) {
+    const x = X(P[i]), y = Y(P[i]), r = ICON ? 9 : 7;
+    const g = ctx.createRadialGradient(x, y, 0, x, y, r);
+    g.addColorStop(0, `hsla(${hue[ring[i]]},100%,75%,1)`); g.addColorStop(1, `hsla(${hue[ring[i]]},100%,60%,0)`);
+    ctx.fillStyle = g; ctx.beginPath(); ctx.arc(x, y, r, 0, TAU); ctx.fill();
+  }
+  document.body.dataset.ready = "1";
+})();
+</script>
+</body>
+</html>
