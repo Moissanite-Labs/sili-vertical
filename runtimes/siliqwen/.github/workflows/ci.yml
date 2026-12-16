@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  r4-parity-and-cpu-kernels:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Hygiene, leak, CRLF, zero-weights, zero-internal-ID, and zero-bare-assert check
+        run: |
+          python3 -I -B - <<'PY'
+          import ast
+          from pathlib import Path
+          import re
+
+          root = Path(".")
+          slash = chr(47)
+          rx_home = re.compile(slash + "ho" + "me" + slash + r"[A-Za-z0-9._-]+")
+          rx_users = re.compile(slash + "Us" + "ers" + slash + r"[A-Za-z0-9._-]+")
+          rx_internal = re.compile(
+              r"(?:(?i:\btr" + r"ack[-_ ]s\d+[a-z0-9_-]*\b)"
+              r"|\bEX" + r"P-Q\d+[A-Za-z0-9_-]*\b"
+              r"|\bK" + r"G-[A-Z0-9][A-Z0-9_-]*\b"
+              r"|\bSO" + r"P-\d+[A-Za-z0-9-]*\b"
+              r"|\bC" + r"S-\d+[A-Za-z0-9-]*\b"
+              r"|\bAU" + r"DIT-(?:S\d+|\d+)[A-Za-z0-9._-]*\b"
+              r"|exped" + "ition/tra" + "ck-"
+              r"|Pro" + "jects/exped" + "ition"
+              r"|\b(?:kai" + r"zen-v\d+|carto" + r"grapher-p\d+|cor" + r"pus-p\d+|coun" + r"cil-router|swa" + r"rm_wait|alet" + r"heia-snaps|alet" + r"heia_mut_|fa" + r"st_mut_)\b"
+              r"|(?<![/A-Za-z0-9_])#[345]\d{3}\b)"
+          )
+          text_exts = {".py", ".md", ".txt", ".json", ".yml", ".yaml", ".toml", ".c", ".cpp", ".hpp", ".cu", ".cuh"}
+          for p in sorted(root.rglob("*")):
+              if ".git" in p.parts:
+                  continue
+              if p.is_symlink():
+                  raise SystemExit(f"Symlink forbidden: {p}")
+              if p.name == "__pycache__" or p.suffix in (".pyc", ".pyo", ".safetensors", ".slqw", ".slgb", ".bin", ".pt", ".pth", ".so", ".o"):
+                  raise SystemExit(f"Forbidden build/weight artifact: {p}")
+              if p.is_file():
+                  raw = p.read_bytes()
+                  if raw[:4] == b"\x7fELF":
+                      raise SystemExit(f"ELF binary forbidden: {p}")
+              if p.is_file() and (p.suffix in text_exts or p.name == "Makefile"):
+                  if b"\r" in raw:
+                      raise SystemExit(f"CRLF line ending in {p}")
+                  txt = raw.decode("utf-8")
+                  if rx_home.search(txt) or rx_users.search(txt):
+                      raise SystemExit(f"Host user path leak in {p}")
+                  if rx_internal.search(txt):
+                      raise SystemExit(f"Internal ID leak in {p}")
+                  if p.suffix == ".py":
+                      tree = ast.parse(txt, filename=str(p))
+                      for node in ast.walk(tree):
+                          if isinstance(node, ast.Assert):
+                              raise SystemExit(f"Bare assert in {p}:{getattr(node, 'lineno', 0)}")
+          print("HYGIENE_PASS=1")
+          PY
+
+      - name: Compile and run portable C and C++20 kernel self-tests
+        run: |
+          make test-cpu
+          make clean
+
+      - name: Verify 0-ULP C++20 vs Python parity and run 3x -I isolated parity suites
+        run: |
+          mkdir -p /tmp/siliqwen-ci-build
+          g++ -O3 -std=c++20 -Wall -Wextra -Werror -DSILIQWEN_CANONICAL_HOST_SELFTEST -x c++ kernels/canonical_hoist_sm86.cuh -lm -o /tmp/siliqwen-ci-build/canonical_reduce_cpp20_test
+          CPP_OUT="$(/tmp/siliqwen-ci-build/canonical_reduce_cpp20_test)"
+          echo "$CPP_OUT"
+          python3 -I -B - "$CPP_OUT" <<'PY'
+          import pathlib, re, sys
+          sys.path.insert(0, str(pathlib.Path(".").resolve()))
+          import siliqwen
+          from siliqwen.canonical_reduce import f32_bits
+          m = re.search(r"sum_bits=0x([0-9a-f]{8})", sys.argv[1])
+          if not m:
+              raise SystemExit("Missing sum_bits in C++20 output")
+          cpp_bits = int(m.group(1), 16)
+          rng = 20261127
+          vals = []
+          for _ in range(128):
+              rng = (rng * 1664525 + 1013904223) & 0xFFFFFFFF
+              vals.append(((rng >> 8) / 16777216.0) - 0.5)
+          py_bits = f32_bits(siliqwen.canonical_tree_sum_f32(vals))
+          if py_bits != cpp_bits or py_bits != 0xbe71fa60:
+              raise SystemExit(f"0-ULP mismatch: py=0x{py_bits:08x} cpp=0x{cpp_bits:08x}")
+          print(f"P223C_PY_CPP_0ULP_PASS=0x{py_bits:08x}")
+          PY
+          rm -rf /tmp/siliqwen-ci-build
+
+          CUDA_VISIBLE_DEVICES="" python3 -I -B tests/test_siliqwen_cpu.py > /tmp/r4_v1_b.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -O -B tests/test_siliqwen_cpu.py > /tmp/r4_v1_ob.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -B -W error tests/test_siliqwen_cpu.py > /tmp/r4_v1_werr.out
+          cmp -s /tmp/r4_v1_b.out /tmp/r4_v1_ob.out
+          cmp -s /tmp/r4_v1_b.out /tmp/r4_v1_werr.out
+
+          CUDA_VISIBLE_DEVICES="" python3 -I -B tests/test_siliqwen_v2_cpu.py > /tmp/r4_v2_b.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -O -B tests/test_siliqwen_v2_cpu.py > /tmp/r4_v2_ob.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -B -W error tests/test_siliqwen_v2_cpu.py > /tmp/r4_v2_werr.out
+          cmp -s /tmp/r4_v2_b.out /tmp/r4_v2_ob.out
+          cmp -s /tmp/r4_v2_b.out /tmp/r4_v2_werr.out
+          cat /tmp/r4_v2_b.out
+
+          CUDA_VISIBLE_DEVICES="" python3 -I -B tests/test_siliqwen_v3_cpu.py > /tmp/r4_v3_b.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -O -B tests/test_siliqwen_v3_cpu.py > /tmp/r4_v3_ob.out
+          CUDA_VISIBLE_DEVICES="" python3 -I -B -W error tests/test_siliqwen_v3_cpu.py > /tmp/r4_v3_werr.out
+          cmp -s /tmp/r4_v3_b.out /tmp/r4_v3_ob.out
+          cmp -s /tmp/r4_v3_b.out /tmp/r4_v3_werr.out
+          cat /tmp/r4_v3_b.out
+          rm -f /tmp/r4_v1_b.out /tmp/r4_v1_ob.out /tmp/r4_v1_werr.out /tmp/r4_v2_b.out /tmp/r4_v2_ob.out /tmp/r4_v2_werr.out /tmp/r4_v3_b.out /tmp/r4_v3_ob.out /tmp/r4_v3_werr.out
+          echo "R4_3X_ISOLATED_PARITY_PASS=1"

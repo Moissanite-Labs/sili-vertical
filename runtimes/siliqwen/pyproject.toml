@@ -1,0 +1,59 @@
+[build-system]
+requires = ["setuptools>=61.0,<85.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "siliqwen"
+version = "3.0.0"
+description = "SiliQwen 3.0: 0-bpw Linear-RoPE k_bias + H_8 x Had.16.3 KV cache, 62-kernel zero-spill sm_86 engine, U-1 + MXFP8 weights, SECDED, and IRIS."
+readme = "README.md"
+license = {text = "Apache-2.0"}
+requires-python = ">=3.11"
+dependencies = []
+keywords = [
+    "quantization",
+    "a16-lattice",
+    "sloane-hadamard",
+    "actgram-error-feedback",
+    "mxfp8",
+    "secded",
+    "cuda-sm86",
+    "zero-spill",
+    "qwen2",
+    "siliquant",
+]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: Apache Software License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+[project.optional-dependencies]
+torch = [
+    "torch>=2.4,<3.0",
+    "transformers>=5.0,<6.0",
+    "safetensors>=0.4,<1.0",
+]
+dev = [
+    "pytest>=8.0,<10.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/Moissanite-Labs/siliqwen"
+Repository = "https://github.com/Moissanite-Labs/siliqwen"
+Model = "https://huggingface.co/ahrazzle/SiliQwen-3.0"
+
+[project.scripts]
+siliqwen-dequant = "siliqwen.dequant:main"
+siliqwen2-verify = "siliqwen.verify_v2:main"
+siliqwen3-verify = "siliqwen.v3_kv:main"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["siliqwen*"]
